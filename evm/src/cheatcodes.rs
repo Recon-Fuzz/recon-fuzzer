@@ -7,11 +7,12 @@ use alloy_primitives::{Address, Bytes, B256, U256};
 use alloy_sol_types::{sol, SolCall};
 use revm::{
     context_interface::ContextTr,
-    interpreter::{CallInputs, CallOutcome, Gas, InstructionResult, Interpreter, InterpreterResult},
+    interpreter::{CallInputs, CallOutcome, CallValue, Gas, InstructionResult, Interpreter, InterpreterResult},
     interpreter::interpreter_types::{InterpreterTypes, Jumps, StackTr, LegacyBytecode},
     Inspector,
 };
 use revm::context_interface::journaled_state::account::JournaledAccountTr;
+use revm::context_interface::journaled_state::JournalCheckpoint;
 use std::collections::HashMap;
 use std::sync::Arc;
 use crate::storage_layout::{StorageLayout, StorageEntry, StorageType, extract_packed};
@@ -133,6 +134,20 @@ pub struct CheatcodeState {
     pub labels: HashMap<Address, String>,
     /// Whether assume failed (skip this tx)
     pub assume_failed: bool,
+    /// Manual value transfers performed for pranked value-bearing calls, pending
+    /// the call outcome (LIFO; committed on success, reverted on failure). Drained
+    /// every tx — see the drain invariant in `reset_tx`.
+    prank_value_transfers: Vec<PrankValueTransfer>,
+}
+
+/// A value transfer the prank machinery performed from the REAL caller before a
+/// pranked value call, awaiting the call outcome to commit or revert.
+#[derive(Debug, Copy, Clone)]
+struct PrankValueTransfer {
+    checkpoint: JournalCheckpoint,
+    caller: Address,
+    target: Address,
+    value: U256,
 }
 
 impl CheatcodeState {
@@ -162,6 +177,23 @@ impl CheatcodeState {
     pub fn reset_tx(&mut self) {
         self.prank_caller = None;
         self.assume_failed = false;
+        // Drain invariant: every pranked value transfer must have been resolved
+        // (committed/reverted) in `call_end`/`create_end` before the tx ended. A
+        // leftover entry is a leak — it corrupts state AND piles up journal
+        // checkpoints (the throughput-degrading "weird speed" failure mode). Catch
+        // it loudly in debug; never let it persist into the next tx.
+        debug_assert!(
+            self.prank_value_transfers.is_empty(),
+            "prank value-transfer leak: {} unresolved at tx reset",
+            self.prank_value_transfers.len(),
+        );
+        if !self.prank_value_transfers.is_empty() {
+            tracing::warn!(
+                "prank value-transfer leak: {} unresolved at tx reset",
+                self.prank_value_transfers.len(),
+            );
+            self.prank_value_transfers.clear();
+        }
     }
 }
 
@@ -213,6 +245,94 @@ impl CheatcodeInspector {
     /// Track opcode in step() for warp/roll override in step_end()
     pub fn track_opcode(&mut self, opcode: u8) {
         self.last_opcode = opcode;
+    }
+
+    /// Apply prank semantics to a call — including value-bearing calls.
+    ///
+    /// Selection is unchanged from the non-value path: a single-use prank is
+    /// consumed+applied; a persistent prank applies only to direct calls from the
+    /// prank origin. The new behavior is the VALUE path: REVM ties the value payer
+    /// to `caller`, so to keep Foundry semantics (sender spoofed, value paid by the
+    /// REAL caller) we move the ETH from the real caller ourselves and hand the
+    /// pranked frame the same amount as an APPARENT value (so REVM does not charge
+    /// it again to the spoofed, possibly-unloaded caller). The manual transfer is
+    /// committed/reverted in `finish_prank_value_transfer` per the call outcome.
+    ///
+    /// Returns `Some(outcome)` only to short-circuit a failed value transfer.
+    pub fn apply_prank_to_call<CTX: ContextTr>(
+        &mut self,
+        context: &mut CTX,
+        inputs: &mut CallInputs,
+    ) -> Option<CallOutcome> {
+        use revm::context_interface::JournalTr;
+
+        let real_caller = inputs.caller;
+        let prank_caller = if let Some(prank_addr) = self.state.prank_caller.take() {
+            Some(prank_addr)
+        } else if let Some(prank_addr) = self.state.start_prank_caller {
+            (self.state.prank_origin == Some(real_caller)).then_some(prank_addr)
+        } else {
+            None
+        }?;
+
+        // Only the value path needs the transfer machinery; zero-value pranked
+        // calls fall through to a plain caller spoof (hot-path identical to before).
+        if let Some(value) = inputs.transfer_value().filter(|v| *v > U256::ZERO) {
+            let checkpoint = context.journal_mut().checkpoint();
+            match context.journal_mut().transfer(real_caller, inputs.target_address, value) {
+                Ok(None) => {
+                    inputs.value = CallValue::Apparent(value);
+                    self.state.prank_value_transfers.push(PrankValueTransfer {
+                        checkpoint,
+                        caller: prank_caller,
+                        target: inputs.target_address,
+                        value,
+                    });
+                }
+                Ok(Some(err)) => {
+                    // Transfer rejected (e.g. insufficient balance) — unwind + fail the call.
+                    context.journal_mut().checkpoint_revert(checkpoint);
+                    return Some(call_error(err.into(), inputs));
+                }
+                Err(_) => {
+                    context.journal_mut().checkpoint_revert(checkpoint);
+                    return Some(call_error(InstructionResult::FatalExternalError, inputs));
+                }
+            }
+        }
+
+        inputs.caller = prank_caller;
+        None
+    }
+
+    /// Resolve the pending pranked value transfer for a finishing call: commit it
+    /// if the call succeeded, revert it (unwinding the manual transfer) if it
+    /// failed. A no-op when nothing is pending — the common case.
+    pub(crate) fn finish_prank_value_transfer<CTX: ContextTr>(
+        &mut self,
+        context: &mut CTX,
+        inputs: &CallInputs,
+        outcome: &CallOutcome,
+    ) {
+        use revm::context_interface::JournalTr;
+
+        let Some(pending) = self.state.prank_value_transfers.last().copied() else {
+            return;
+        };
+        // Match this frame to the pending entry (LIFO: innermost call_end first).
+        if pending.caller != inputs.caller
+            || pending.target != inputs.target_address
+            || inputs.apparent_value() != Some(pending.value)
+        {
+            return;
+        }
+
+        self.state.prank_value_transfers.pop();
+        if outcome.result.result.is_ok() {
+            context.journal_mut().checkpoint_commit();
+        } else {
+            context.journal_mut().checkpoint_revert(pending.checkpoint);
+        }
     }
 
     /// Regenerate the kept calls for a single `vm.generateCalls(count)`
@@ -893,55 +1013,35 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CheatcodeI
         // But if Target calls SubTarget, that should have msg.sender=Target (NOT ADMIN)
         
         let current_caller = inputs.caller;
-        let transfers_value = inputs.transfers_value();
-        
+
         // Debug: log call details when prank is active
         if self.state.start_prank_caller.is_some() || self.state.prank_caller.is_some() {
             tracing::debug!(
                 "Call with prank active: target={:?}, caller={:?}, prank_origin={:?}, start_prank_caller={:?}, prank_caller={:?}, transfers_value={}",
-                target, current_caller, self.state.prank_origin, self.state.start_prank_caller, self.state.prank_caller, transfers_value
+                target, current_caller, self.state.prank_origin, self.state.start_prank_caller, self.state.prank_caller, inputs.transfers_value()
             );
         }
-        
-        if !transfers_value {
-            // Check for single-use prank first
-            if let Some(prank_addr) = self.state.prank_caller.take() {
-                // Single prank - always apply to the next call and clear
-                inputs.caller = prank_addr;
-                tracing::debug!("Applied single prank: caller changed from {:?} to {:?}", current_caller, prank_addr);
-            } else if let Some(prank_addr) = self.state.start_prank_caller {
-                // Persistent prank - only apply if caller matches the prank origin
-                // prank_origin is set when startPrank is called to the address that called startPrank
-                
-                // Only apply prank if this call is from the original pranked context
-                if self.state.prank_origin == Some(current_caller) {
-                    inputs.caller = prank_addr;
-                    tracing::debug!("Applied startPrank: caller changed from {:?} to {:?}", current_caller, prank_addr);
-                } else {
-                    tracing::debug!(
-                        "Prank NOT applied: current_caller {:?} != prank_origin {:?}",
-                        current_caller, self.state.prank_origin
-                    );
-                }
-                // If caller doesn't match origin, this is an internal call - don't modify
-            }
-        } else {
-            // Value transfer - consume single prank but don't apply it
-            if self.state.prank_caller.is_some() {
-                let _ = self.state.prank_caller.take();
-                tracing::debug!("Prank skipped due to value transfer, prank consumed");
-            }
+
+        // Single unified prank application — now correct on value-bearing calls too.
+        let outcome = self.apply_prank_to_call(context, inputs);
+        if current_caller != inputs.caller {
+            tracing::debug!(
+                "Applied prank: caller changed from {:?} to {:?}",
+                current_caller, inputs.caller
+            );
         }
-        
-        None
+        outcome
     }
 
     fn call_end(
         &mut self,
-        _context: &mut CTX,
-        _inputs: &CallInputs,
+        context: &mut CTX,
+        inputs: &CallInputs,
         outcome: &mut CallOutcome,
     ) {
+        // Resolve a pending pranked value transfer (no-op unless one is pending).
+        self.finish_prank_value_transfer(context, inputs, outcome);
+
         // Cheap any-depth assertion-failure detection. Mirrors the equivalent
         // logic in CombinedInspector so callers that use only this inspector
         // (notably `EvmState::exec_tx`, hit by every shrink replay) still
@@ -984,6 +1084,21 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CheatcodeI
         }
 
         None
+    }
+}
+
+/// Build a failed CallOutcome (used to short-circuit a rejected pranked value transfer).
+fn call_error(result: InstructionResult, inputs: &CallInputs) -> CallOutcome {
+    CallOutcome {
+        result: InterpreterResult {
+            result,
+            output: Bytes::new(),
+            gas: Gas::new(inputs.gas_limit),
+        },
+        memory_offset: inputs.return_memory_offset.clone(),
+        precompile_call_logs: vec![],
+        was_precompile_called: false,
+        charged_new_account_state_gas: false,
     }
 }
 

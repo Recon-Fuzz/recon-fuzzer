@@ -987,40 +987,24 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedIn
             });
         }
 
-        // Apply prank if set (modify the caller for the next call)
-        // IMPORTANT: Only apply prank if there's NO value transfer
-        // When value is transferred, REVM expects the caller account to be loaded in the journal
-        // Changing caller to a pranked address that isn't loaded causes REVM to panic
-        // This also matches Foundry's behavior where prank only affects msg.sender,
-        // not the actual source of transferred funds
-        let transfers_value = inputs.transfers_value();
-
-        if !transfers_value {
-            // Check for single-use prank first
-            if let Some(prank_addr) = self.cheatcode.state.prank_caller.take() {
-                // Single prank - apply once and clear
-                inputs.caller = prank_addr;
-            } else if let Some(prank_addr) = self.cheatcode.state.start_prank_caller {
-                // Persistent prank - ONLY apply if caller matches prank_origin
-                // prank_origin is the address that called startPrank
-                // This ensures internal calls (e.g., Spoke -> Hub) are NOT pranked
-                // Only direct calls FROM the pranking contract should be affected
-                if self.cheatcode.state.prank_origin == Some(inputs.caller) {
-                    inputs.caller = prank_addr;
-                }
+        // Unified prank application (now correct on value-bearing calls too),
+        // shared with the standalone cheatcode inspector. If it short-circuits the
+        // call (failed value transfer), no call_end fires for this frame — so
+        // balance the call_depth incremented at the top of this hook.
+        if let Some(outcome) = self.cheatcode.apply_prank_to_call(context, inputs) {
+            if self.call_depth > 0 {
+                self.call_depth -= 1;
             }
-        } else {
-            // Value transfer - consume single prank but don't apply it
-            // This ensures single-use prank is "used up" even on value-transferring calls
-            if self.cheatcode.state.prank_caller.is_some() {
-                let _ = self.cheatcode.state.prank_caller.take();
-            }
+            return Some(outcome);
         }
 
         None
     }
 
-    fn call_end(&mut self, _context: &mut CTX, _inputs: &CallInputs, outcome: &mut CallOutcome) {
+    fn call_end(&mut self, context: &mut CTX, inputs: &CallInputs, outcome: &mut CallOutcome) {
+        // Resolve a pending pranked value transfer (no-op unless one is pending).
+        self.cheatcode.finish_prank_value_transfer(context, inputs, outcome);
+
         // Cheap any-depth assertion-failure detection. Both flags are sticky
         // for the tx — once set they stay set. Cost: at most a 4-byte selector
         // + 1-byte panic-code compare per CALL frame.
