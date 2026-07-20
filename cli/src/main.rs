@@ -67,6 +67,16 @@ struct FuzzArgs {
     #[arg(long)]
     shrink_limit: Option<usize>,
 
+    /// Cap on the per-tx timestamp advance, in seconds (Echidna `maxTimeDelay`,
+    /// default 604800). Setting it also suppresses the constant-derived adjustment.
+    #[arg(long)]
+    max_time_delay: Option<u64>,
+
+    /// Cap on the per-tx block-number advance (Echidna `maxBlockDelay`,
+    /// default 60480). Setting it also suppresses the constant-derived adjustment.
+    #[arg(long)]
+    max_block_delay: Option<u64>,
+
     /// Sequence length - calls per sequence (default: 100)
     #[arg(long)]
     seq_len: Option<usize>,
@@ -277,6 +287,57 @@ where
         .map_err(|e| serde::de::Error::custom(format!("invalid U256 value {:?}: {}", t, e)))
 }
 
+/// Deserializer for echidna-compatible `u64` fields, layered on [`deserialize_u256_opt`]
+/// so both accept the same scalar forms. A value too large for `u64` is rejected rather
+/// than truncated — fuzzing under a bound the user did not choose is the exact failure
+/// this parsing exists to prevent.
+fn deserialize_u64_opt<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(v) = deserialize_u256_opt(deserializer)? else {
+        return Ok(None);
+    };
+    u64::try_from(v).map(Some).map_err(|_| {
+        serde::de::Error::custom(format!(
+            "value {} does not fit in 64 bits (recon-fuzzer's representation for this setting)",
+            v
+        ))
+    })
+}
+
+/// Every echidna.yaml key recon-fuzzer knows about, whether it is mapped onto a setting
+/// or deliberately ignored. Anything outside this list is reported at startup.
+const KNOWN_CONFIG_KEYS: &[&str] = &[
+    // mapped
+    "testMode", "prefix", "corpusDir", "contractAddr", "deployer", "sender",
+    "testLimit", "shrinkLimit", "seqLen", "workers", "timeout", "stopOnFail",
+    "rpcUrl", "rpcBlock", "allContracts", "mutableOnly", "filterFunctions",
+    "filterBlacklist", "balanceAddr", "balanceContract", "chainId",
+    "maxTimeDelay", "maxBlockDelay", "maxValue", "maxGasprice", "propMaxGas", "testMaxGas",
+    "lcovEnable", "lcovInterval", "coverageMode", "shortcutsEnable",
+    // knowingly accepted and ignored
+    "coverage", "cryticArgs", "format", "quiet",
+];
+
+/// Warn about config keys recon-fuzzer does not act on.
+fn warn_unhandled_config_keys(raw: &yaml_serde::Value) {
+    let Some(map) = raw.as_mapping() else { return };
+    let unknown: Vec<String> = map
+        .keys()
+        .filter_map(|k| k.as_str())
+        .filter(|k| !KNOWN_CONFIG_KEYS.contains(k))
+        .map(|k| k.to_string())
+        .collect();
+    if !unknown.is_empty() {
+        warn!(
+            "Config keys not honored by recon-fuzzer (ignored): {}. \
+             The campaign will run WITHOUT these settings.",
+            unknown.join(", ")
+        );
+    }
+}
+
 /// Parse an address from hex string
 fn parse_address(s: &str) -> Result<Address> {
     let s = s.strip_prefix("0x").unwrap_or(s);
@@ -312,6 +373,24 @@ struct FlatConfig {
     shrink_limit: Option<usize>,
     #[serde(rename = "seqLen")]
     seq_len: Option<usize>,
+    /// Echidna-compatible: cap on the per-tx timestamp advance, in seconds.
+    #[serde(rename = "maxTimeDelay", default, deserialize_with = "deserialize_u64_opt")]
+    max_time_delay: Option<u64>,
+    /// Echidna-compatible: cap on the per-tx block-number advance.
+    #[serde(rename = "maxBlockDelay", default, deserialize_with = "deserialize_u64_opt")]
+    max_block_delay: Option<u64>,
+    /// Echidna-compatible: cap on the value carried by a generated transaction.
+    #[serde(rename = "maxValue", default, deserialize_with = "deserialize_u256_opt")]
+    max_value: Option<U256>,
+    /// Echidna-compatible: cap on the gas price of a generated transaction.
+    #[serde(rename = "maxGasprice", default, deserialize_with = "deserialize_u256_opt")]
+    max_gasprice: Option<U256>,
+    /// Echidna-compatible: gas limit used when evaluating a property.
+    #[serde(rename = "propMaxGas", default, deserialize_with = "deserialize_u64_opt")]
+    prop_max_gas: Option<u64>,
+    /// Echidna-compatible: gas limit used for generated transactions.
+    #[serde(rename = "testMaxGas", default, deserialize_with = "deserialize_u64_opt")]
+    test_max_gas: Option<u64>,
     workers: Option<u8>,
     timeout: Option<u64>,
     #[serde(rename = "stopOnFail")]
@@ -490,14 +569,24 @@ fn run_fuzz(args: FuzzArgs) -> Result<()> {
     // Initialize default config
     let mut config = config::global::EConfig::default();
 
+    // Set once the user configures a cap explicitly, which makes it final against the
+    // constant-derived adjustment further down.
+    let mut time_delay_explicit = false;
+    let mut block_delay_explicit = false;
+
     // Load config from file if specified
     if let Some(config_path) = &args.config {
         info!("Loading config from {:?}", config_path);
         let file = std::fs::File::open(config_path).context("Failed to open config file")?;
 
-        // Parse into flat config
+        // Parsed twice: once into the typed view we act on, once as raw keys so we can
+        // report the ones we ignore.
+        let raw: yaml_serde::Value =
+            yaml_serde::from_reader(std::io::BufReader::new(&file)).unwrap_or(yaml_serde::Value::Null);
+        let file = std::fs::File::open(config_path).context("Failed to re-open config file")?;
         let flat: FlatConfig =
             yaml_serde::from_reader(file).context("Failed to parse config file")?;
+        warn_unhandled_config_keys(&raw);
 
         // Map flat config to EConfig structure
         if let Some(mode) = flat.test_mode {
@@ -531,6 +620,27 @@ fn run_fuzz(args: FuzzArgs) -> Result<()> {
         }
         if let Some(len) = flat.seq_len {
             config.campaign_conf.seq_len = len;
+        }
+        // An explicitly configured cap is final; see `*_delay_explicit`.
+        if let Some(d) = flat.max_time_delay {
+            config.tx_conf.max_time_delay = d;
+            time_delay_explicit = true;
+        }
+        if let Some(d) = flat.max_block_delay {
+            config.tx_conf.max_block_delay = d;
+            block_delay_explicit = true;
+        }
+        if let Some(v) = flat.max_value {
+            config.tx_conf.max_value = v;
+        }
+        if let Some(g) = flat.max_gasprice {
+            config.tx_conf.max_gasprice = g;
+        }
+        if let Some(g) = flat.prop_max_gas {
+            config.tx_conf.prop_gas = g;
+        }
+        if let Some(g) = flat.test_max_gas {
+            config.tx_conf.tx_gas = g;
         }
         if let Some(workers) = flat.workers {
             config.campaign_conf.workers = workers;
@@ -598,6 +708,15 @@ fn run_fuzz(args: FuzzArgs) -> Result<()> {
     }
     if let Some(len) = args.seq_len {
         config.campaign_conf.seq_len = len;
+    }
+    // A flag beats the config file; either counts as explicit.
+    if let Some(d) = args.max_time_delay {
+        config.tx_conf.max_time_delay = d;
+        time_delay_explicit = true;
+    }
+    if let Some(d) = args.max_block_delay {
+        config.tx_conf.max_block_delay = d;
+        block_delay_explicit = true;
     }
     if let Some(seed) = args.seed {
         config.campaign_conf.seed = Some(seed);
@@ -795,14 +914,14 @@ fn run_fuzz(args: FuzzArgs) -> Result<()> {
                 // Auto-adjust max_time_delay and max_block_delay based on constants
                 // This allows reaching exact timestamps/blocks found in source code
                 let required_delays = analysis::slither::calculate_required_delays(&info);
-                if required_delays.max_time_delay > config.tx_conf.max_time_delay {
+                if !time_delay_explicit && required_delays.max_time_delay > config.tx_conf.max_time_delay {
                     info!(
                         "Auto-adjusting max_time_delay: {} -> {} (to reach timestamp constants)",
                         config.tx_conf.max_time_delay, required_delays.max_time_delay
                     );
                     config.tx_conf.max_time_delay = required_delays.max_time_delay;
                 }
-                if required_delays.max_block_delay > config.tx_conf.max_block_delay {
+                if !block_delay_explicit && required_delays.max_block_delay > config.tx_conf.max_block_delay {
                     info!(
                     "Auto-adjusting max_block_delay: {} -> {} (to reach block number constants)",
                     config.tx_conf.max_block_delay, required_delays.max_block_delay
@@ -858,14 +977,15 @@ fn run_fuzz(args: FuzzArgs) -> Result<()> {
                                 // Auto-adjust max_time_delay and max_block_delay based on constants
                                 let required_delays =
                                     analysis::slither::calculate_required_delays(&info);
-                                if required_delays.max_time_delay > config.tx_conf.max_time_delay {
+                                if !time_delay_explicit && required_delays.max_time_delay > config.tx_conf.max_time_delay {
                                     info!(
                                     "Auto-adjusting max_time_delay: {} -> {} (to reach timestamp constants)",
                                     config.tx_conf.max_time_delay, required_delays.max_time_delay
                                 );
                                     config.tx_conf.max_time_delay = required_delays.max_time_delay;
                                 }
-                                if required_delays.max_block_delay > config.tx_conf.max_block_delay
+                                if !block_delay_explicit
+                                    && required_delays.max_block_delay > config.tx_conf.max_block_delay
                                 {
                                     info!(
                                     "Auto-adjusting max_block_delay: {} -> {} (to reach block number constants)",
@@ -1409,6 +1529,7 @@ fn run_fuzz(args: FuzzArgs) -> Result<()> {
             deployed_addr, // Use actual deployed address
             &echidna_funcs,
             &fuzzable_sigs,
+            &env.cfg.sol_conf.prefix,
         );
 
         info!(
