@@ -207,7 +207,12 @@ impl TestValue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TestType {
     /// Property test: function starting with "echidna_" that returns bool
-    PropertyTest { name: String, addr: Address },
+    PropertyTest {
+        name: String,
+        addr: Address,
+        /// What this property must do to pass, derived from its name at registration.
+        goal: crate::testing::verdict::PropertyGoal,
+    },
 
     /// Assertion test: function containing assert() calls
     AssertionTest {
@@ -306,13 +311,19 @@ pub struct EchidnaTest {
 }
 
 impl EchidnaTest {
-    /// Create a new open property test
-    pub fn property(name: impl Into<String>, addr: Address) -> Self {
+    /// Create a new open property test. `goal` comes from
+    /// [`crate::testing::verdict::PropertyGoal::for_name`].
+    pub fn property(
+        name: impl Into<String>,
+        addr: Address,
+        goal: crate::testing::verdict::PropertyGoal,
+    ) -> Self {
         Self {
             state: TestState::Open,
             test_type: TestType::PropertyTest {
                 name: name.into(),
                 addr,
+                goal,
             },
             value: TestValue::NoValue,
             reproducer: Vec::new(),
@@ -392,6 +403,7 @@ pub fn create_tests(
     contract_addr: Address,
     echidna_tests: &[&alloy_json_abi::Function],
     fuzzable_sigs: &[(String, Vec<String>)],
+    test_prefix: &str,
 ) -> Vec<EchidnaTest> {
     use config::solidity::TestMode;
     match mode {
@@ -411,7 +423,13 @@ pub fn create_tests(
 
         TestMode::Property => echidna_tests
             .iter()
-            .map(|f| EchidnaTest::property(&f.name, contract_addr))
+            .map(|f| {
+                EchidnaTest::property(
+                    &f.name,
+                    contract_addr,
+                    crate::testing::verdict::PropertyGoal::for_name(&f.name, test_prefix),
+                )
+            })
             .collect(),
 
         TestMode::Optimization => echidna_tests

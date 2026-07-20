@@ -4,6 +4,7 @@
 //! Contains test types, checking logic, and worker-specific checking functions.
 
 mod check;
+pub mod verdict;
 mod types;
 mod worker;
 
@@ -16,9 +17,10 @@ pub use types::{
 
 // Re-export all public items from check
 pub use check::{
-    check_assertion, check_call_test_predicate, check_etest, classify_result, update_open_test,
-    CallRes,
+    check_assertion, check_call_test_predicate, check_etest, extract_assertion_signals,
+    update_open_test, AssertionSignals,
 };
+pub use verdict::{Outcome, PropertyGoal};
 
 // Re-export all public items from worker
 pub use worker::{
