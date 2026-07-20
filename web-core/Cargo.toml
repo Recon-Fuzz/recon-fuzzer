@@ -8,7 +8,7 @@ description = "Web UI backend for recon-fuzzer"
 [dependencies]
 # Web framework
 axum = { version = "0.8", features = ["ws"] }
-tower-http = { version = "0.6", features = ["fs", "cors"] }
+tower-http = { version = "0.7", features = ["fs", "cors"] }
 
 # Async runtime
 tokio.workspace = true
@@ -38,7 +38,7 @@ config.workspace = true
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 rcgen = "0.14"
 rustls = { version = "0.23", features = ["ring"] }
-rustls-pki-types = "1"
+rustls-pki-types = "1.15"
 rustls-pemfile = "2"
 
 # Utils
