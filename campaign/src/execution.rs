@@ -753,7 +753,20 @@ pub fn execute_sequence_worker_with_checkpoints(
             // immutable copy via refcount bump rather than deep-cloning.
             // Shrink replay paths install the failing test's frozen dict
             // snapshot directly onto `vm.generate_calls_context` instead.
-            let dict_arc = std::sync::Arc::new(worker.gen_dict.clone());
+            // Deep-clone the dictionary ONLY when it has actually changed since the
+            // last sequence. The dictionary grows all campaign, so cloning it every
+            // sequence made total work quadratic in elapsed time — the cause of
+            // throughput decaying as 1/t while Echidna (persistent structures, O(1)
+            // sharing) stays flat.
+            let version = worker.gen_dict.version;
+            let dict_arc = match &worker.dict_snapshot {
+                Some((v, arc)) if *v == version => arc.clone(),
+                _ => {
+                    let arc = std::sync::Arc::new(worker.gen_dict.clone());
+                    worker.dict_snapshot = Some((version, arc.clone()));
+                    arc
+                }
+            };
             Some((fuzzable_funcs, dict_arc))
         }
     } else {
@@ -939,7 +952,20 @@ pub fn execute_sequence_worker(
         if fuzzable_funcs.is_empty() {
             None
         } else {
-            let dict_arc = std::sync::Arc::new(worker.gen_dict.clone());
+            // Deep-clone the dictionary ONLY when it has actually changed since the
+            // last sequence. The dictionary grows all campaign, so cloning it every
+            // sequence made total work quadratic in elapsed time — the cause of
+            // throughput decaying as 1/t while Echidna (persistent structures, O(1)
+            // sharing) stays flat.
+            let version = worker.gen_dict.version;
+            let dict_arc = match &worker.dict_snapshot {
+                Some((v, arc)) if *v == version => arc.clone(),
+                _ => {
+                    let arc = std::sync::Arc::new(worker.gen_dict.clone());
+                    worker.dict_snapshot = Some((version, arc.clone()));
+                    arc
+                }
+            };
             Some((fuzzable_funcs, dict_arc))
         }
     } else {

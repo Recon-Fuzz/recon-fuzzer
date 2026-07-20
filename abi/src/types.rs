@@ -176,8 +176,17 @@ pub struct GenDict {
     /// Using Vec instead of HashSet since DynSolValue doesn't impl Hash
     pub constants: FxHashMap<ValueKind, Vec<DynSolValue>>,
 
-    /// Complete calls seen during fuzzing, for replay
+    /// Complete calls seen during fuzzing, for replay. Deduplicated via
+    /// [`GenDict::seen_calls`] so it saturates rather than growing with campaign
+    /// duration (Echidna keeps these in a `Set`).
     pub whole_calls: FxHashMap<String, Vec<SolCall>>,
+
+    /// Hashes of the calls already in `whole_calls`, so `add_call` is idempotent.
+    pub seen_calls: rustc_hash::FxHashSet<u64>,
+
+    /// Bumped on every mutation. Lets a worker reuse its `Arc<GenDict>` snapshot
+    /// across sequences instead of deep-cloning an unchanged dictionary.
+    pub version: u64,
 
     /// RNG seed
     pub seed: u64,
@@ -220,6 +229,8 @@ impl Default for GenDict {
             dict_freq: 0.40, // 40% dictionary, 60% synthesis
             constants: FxHashMap::default(),
             whole_calls: FxHashMap::default(),
+            seen_calls: rustc_hash::FxHashSet::default(),
+            version: 0,
             seed: 0,
             return_types: FxHashMap::default(),
             dict_values: CachedSet::new(),
@@ -230,6 +241,19 @@ impl Default for GenDict {
             optimization_hot_signed_values: BTreeSet::new(),
         }
     }
+}
+
+/// Hash a call by its signature plus the debug rendering of each argument.
+/// `DynSolValue` implements neither `Hash` nor `Ord`, and its `Debug` output is
+/// injective over the variants the fuzzer produces, so this is a sound identity.
+fn hash_sol_call(sig: &str, call: &SolCall) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    sig.hash(&mut h);
+    for v in &call.1 {
+        format!("{v:?}").hash(&mut h);
+    }
+    h.finish()
 }
 
 impl GenDict {
@@ -392,6 +416,7 @@ impl GenDict {
     
     /// Add a numeric constant and its variants to the dictionary
     pub fn add_numeric_constant(&mut self, n: i128) {
+        self.version = self.version.wrapping_add(1);
         // Skip if base value already known — variants were generated on first insertion
         if let Ok(base) = I256::try_from(n) {
             if self.signed_dict_values.contains(&base) {
@@ -418,6 +443,7 @@ impl GenDict {
     /// Updates both constants map, dict_values set, and signed_dict_values
     /// Also generates ±N and ±N±3 variants for numeric constants
     pub fn add_constants(&mut self, values: impl IntoIterator<Item = DynSolValue>) {
+        self.version = self.version.wrapping_add(1);
         for val in values {
             // Also add to dict_values if it's a numeric type
             // AND generate signed variants with make_num_values
@@ -460,7 +486,14 @@ impl GenDict {
         self.add_constants(std::iter::once(val));
     }
 
-    /// Add a call to the dictionary
+    /// Add a call to the dictionary, ignoring one already recorded.
+    ///
+    /// Echidna stores these as `Map SolSignature (Set SolCall)` (`Echidna.ABI`), so its
+    /// dictionary SATURATES at the number of distinct calls. Storing duplicates instead
+    /// makes the dictionary grow linearly with campaign duration; since the dictionary is
+    /// snapshotted per sequence, that turns total work quadratic in elapsed time and
+    /// throughput decays as 1/t. `DynSolValue` implements neither `Hash` nor `Ord`, so
+    /// membership is keyed on a hash of the call's canonical rendering instead.
     pub fn add_call(&mut self, call: SolCall) {
         let mut sig = String::with_capacity(call.0.len() + 32);
         sig.push_str(&call.0);
@@ -472,7 +505,12 @@ impl GenDict {
             sig.push_str(v.sol_type_name().as_deref().unwrap_or(""));
         }
         sig.push(')');
+
+        if !self.seen_calls.insert(hash_sol_call(&sig, &call)) {
+            return;
+        }
         self.whole_calls.entry(sig).or_default().push(call);
+        self.version = self.version.wrapping_add(1);
     }
 
     /// Add calls to the dictionary
