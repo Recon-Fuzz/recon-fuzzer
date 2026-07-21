@@ -892,6 +892,11 @@ impl EvmState {
 
         // 3. Check for new coverage - ONLY take write lock if there's actually new coverage
         let result_bit = 1u64 << tx_result.to_bit_index();
+        // An out-of-gas tx stops wherever the gas happened to run out, so its terminal
+        // PC carries no information about reaching new behaviour. Counting it makes the
+        // result dimension unbounded: measured on Drips, 98% of corpus growth came from
+        // OOG txs ending at ever-different PCs while instruction coverage stayed flat.
+        let track_result = !matches!(tx_result, TxResult::ErrorOutOfGas);
         let mut has_new_coverage = false;
 
         if !inspector.touched.is_empty() {
@@ -925,7 +930,8 @@ impl EvmState {
                             Some(cc) => match cc.get(&pc) {
                                 Some(&(depths, results)) => {
                                     let new_depth = (depths & depth_bit) == 0;
-                                    let new_result = is_last_pc && (results & result_bit) == 0;
+                                    let new_result =
+                                        is_last_pc && track_result && (results & result_bit) == 0;
                                     new_depth || new_result
                                 }
                                 None => true, // New PC = new coverage
@@ -966,7 +972,8 @@ impl EvmState {
 
                         let entry = contract_cov.entry(pc).or_insert((0, 0));
                         let new_depth = (entry.0 & depth_bit) == 0;
-                        let new_result = is_last_pc && (entry.1 & result_bit) == 0;
+                        let new_result =
+                            is_last_pc && track_result && (entry.1 & result_bit) == 0;
 
                         if new_depth || new_result {
                             has_new_coverage = true;
@@ -974,8 +981,8 @@ impl EvmState {
 
                         // Always update depth bit for all PCs
                         entry.0 |= depth_bit;
-                        // Result bit ONLY for last PC
-                        if is_last_pc {
+                        // Result bit ONLY for last PC, and never for out-of-gas
+                        if is_last_pc && track_result {
                             entry.1 |= result_bit;
                         }
                         j += 1;
