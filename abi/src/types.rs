@@ -415,58 +415,68 @@ impl GenDict {
     }
     
     /// Add a numeric constant and its variants to the dictionary
-    pub fn add_numeric_constant(&mut self, n: i128) {
-        self.version = self.version.wrapping_add(1);
+    /// Returns whether anything was actually inserted, so callers can avoid
+    /// invalidating the per-sequence dictionary snapshot on a no-op.
+    pub fn add_numeric_constant(&mut self, n: i128) -> bool {
         // Skip if base value already known — variants were generated on first insertion
         if let Ok(base) = I256::try_from(n) {
             if self.signed_dict_values.contains(&base) {
-                return;
+                return false;
             }
         }
+        let mut changed = false;
         // Inline make_num_values to avoid Vec<I256> allocation on the hot path
         let neg_n = n.saturating_neg();
         for &range_n in &[n, neg_n] {
             for offset in -3i128..=3 {
                 if let Ok(val) = I256::try_from(range_n.saturating_add(offset)) {
-                    self.signed_dict_values.insert(val);
+                    changed |= self.signed_dict_values.insert(val);
                     if val >= I256::ZERO {
                         if let Ok(unsigned) = val.try_into() {
-                            self.dict_values.insert(unsigned);
+                            changed |= self.dict_values.insert(unsigned);
                         }
                     }
                 }
             }
         }
+        if changed {
+            self.version = self.version.wrapping_add(1);
+        }
+        changed
     }
 
     /// Add constants to the dictionary
     /// Updates both constants map, dict_values set, and signed_dict_values
     /// Also generates ±N and ±N±3 variants for numeric constants
     pub fn add_constants(&mut self, values: impl IntoIterator<Item = DynSolValue>) {
-        self.version = self.version.wrapping_add(1);
+        // Bumping the version unconditionally would invalidate every worker's
+        // dictionary snapshot on every call — and `add_value` runs many times per
+        // transaction — which reinstates the per-sequence deep clone this exists to
+        // avoid. Only a real insertion counts.
+        let mut changed = false;
         for val in values {
             // Also add to dict_values if it's a numeric type
             // AND generate signed variants with make_num_values
             match &val {
                 DynSolValue::Uint(u, _) => {
-                    self.dict_values.insert(*u);
+                    changed |= self.dict_values.insert(*u);
                     // Generate signed variants if value fits in i128
                     if *u <= U256::from(i128::MAX as u128) {
                         let n = u.try_into().unwrap_or(0i128);
-                        self.add_numeric_constant(n);
+                        changed |= self.add_numeric_constant(n);
                     }
                 }
                 DynSolValue::Int(i, _) => {
                     // Add to signed dict
-                    self.signed_dict_values.insert(*i);
+                    changed |= self.signed_dict_values.insert(*i);
                     // Also generate variants
                     if let Ok(n) = i128::try_from(*i) {
-                        self.add_numeric_constant(n);
+                        changed |= self.add_numeric_constant(n);
                     }
                     // Add unsigned abs if positive
                     if *i >= I256::ZERO {
                         if let Ok(unsigned) = (*i).try_into() {
-                            self.dict_values.insert(unsigned);
+                            changed |= self.dict_values.insert(unsigned);
                         }
                     }
                 }
@@ -475,9 +485,13 @@ impl GenDict {
 
             let kind = ValueKind::from_value(&val);
             let vec = self.constants.entry(kind).or_default();
-            if vec.len() < 200 {
+            if vec.len() < 200 && !vec.contains(&val) {
                 vec.push(val);
+                changed = true;
             }
+        }
+        if changed {
+            self.version = self.version.wrapping_add(1);
         }
     }
 
