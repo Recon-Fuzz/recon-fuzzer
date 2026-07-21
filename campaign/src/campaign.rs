@@ -59,6 +59,7 @@ pub fn run_campaign(
     // Clone shared refs for workers
     let test_refs = env.test_refs.clone();
     let coverage_ref_runtime = env.coverage_ref_runtime.clone();
+    let coverage_ref_edge = env.coverage_ref_edge.clone();
     let coverage_ref_init = env.coverage_ref_init.clone();
     let corpus_ref = env.corpus_ref.clone();
     let corpus_seen = env.corpus_seen.clone();
@@ -104,10 +105,64 @@ pub fn run_campaign(
         }
     };
 
+    // `combo`: alternate workers between edge and full coverage. The two novelty
+    // signals are independent — edge markers live in `coverage_ref_edge`, instructions
+    // in `coverage_ref_runtime` — but both admit to the same corpus, so each half
+    // explores what the other's metric cannot see.
+    let combo_mode = env.cfg.campaign_conf.coverage_mode.eq_ignore_ascii_case("combo");
+
+    if combo_mode {
+        let edge_workers = num_workers.div_ceil(2);
+        info!(
+            "Combo coverage: {} worker(s) on edge, {} on full, sharing one corpus",
+            edge_workers,
+            num_workers - edge_workers
+        );
+    }
+
     // Spawn worker threads using scoped threads
     tracing::debug!("About to spawn {} workers", num_workers);
     thread::scope(|s| {
         let mut handles = Vec::new();
+
+        // Dedicated status thread. It reads only shared state, so every field it
+        // prints is campaign-wide — including gas/s, which previously reported a
+        // single worker's local counter. It also keeps the status cadence regular:
+        // printing from inside a worker stalled whenever that worker was busy.
+        {
+            let env_for_status: WorkerEnv = (&*env).into();
+            let stop_flag = stop_flag.clone();
+            let force_stop = force_stop.clone();
+            let total_calls = total_calls.clone();
+            let total_gas = total_gas.clone();
+            let interval = Duration::from_secs(3);
+            let test_limit = env_for_status.cfg.campaign_conf.test_limit;
+            s.spawn(move || {
+                let mut last_gas: usize = 0;
+                let mut last_at = Instant::now();
+                loop {
+                    thread::sleep(Duration::from_millis(200));
+                    if stop_flag.load(Ordering::Relaxed) || force_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if last_at.elapsed() < interval {
+                        continue;
+                    }
+                    let secs = last_at.elapsed().as_secs_f64().max(f64::EPSILON);
+                    let gas_now = total_gas.load(Ordering::Relaxed);
+                    let gas_per_second = ((gas_now.saturating_sub(last_gas)) as f64 / secs) as u64;
+                    last_gas = gas_now;
+                    last_at = Instant::now();
+
+                    print_status_worker(
+                        &env_for_status,
+                        total_calls.load(Ordering::Relaxed),
+                        test_limit,
+                        gas_per_second,
+                    );
+                }
+            });
+        }
 
         for worker_id in 0..num_workers {
             tracing::debug!("Creating worker {}", worker_id);
@@ -118,6 +173,7 @@ pub fn run_campaign(
             let total_gas = total_gas.clone();
             let test_refs = test_refs.clone();
             let coverage_ref_runtime = coverage_ref_runtime.clone();
+            let coverage_ref_edge = coverage_ref_edge.clone();
             let coverage_ref_init = coverage_ref_init.clone();
             let corpus_ref = corpus_ref.clone();
             let corpus_seen = corpus_seen.clone();
@@ -137,7 +193,17 @@ pub fn run_campaign(
             let web_state = web_state.clone();
             let repro_writer = repro_writer.clone();
             let build_info_snapshot_dir = build_info_snapshot_dir.clone();
-            let vm = vm.clone();
+            let vm = {
+                let mut w = vm.clone();
+                if combo_mode {
+                    w.set_coverage_mode(if worker_id % 2 == 0 {
+                        evm::coverage::CoverageMode::Edge
+                    } else {
+                        evm::coverage::CoverageMode::Full
+                    });
+                }
+                w
+            };
             let corpus_chunk = corpus_chunks[worker_id].clone();
             let worker_seed = base_seed.wrapping_add(worker_id as u64);
             let setup_dict_values = setup_dict_values.clone();
@@ -157,6 +223,7 @@ pub fn run_campaign(
                     cfg,
                     test_refs,
                     coverage_ref_runtime,
+                    coverage_ref_edge,
                     coverage_ref_init,
                     corpus_ref,
                     corpus_seen,
@@ -348,6 +415,7 @@ pub fn run_shrink_campaign(
     // Clone shared refs for workers
     let test_refs = env.test_refs.clone();
     let coverage_ref_runtime = env.coverage_ref_runtime.clone();
+    let coverage_ref_edge = env.coverage_ref_edge.clone();
     let coverage_ref_init = env.coverage_ref_init.clone();
     let corpus_ref = env.corpus_ref.clone();
     let corpus_seen = env.corpus_seen.clone();
@@ -379,6 +447,7 @@ pub fn run_shrink_campaign(
             let force_stop = force_stop.clone();
             let test_refs = test_refs.clone();
             let coverage_ref_runtime = coverage_ref_runtime.clone();
+            let coverage_ref_edge = coverage_ref_edge.clone();
             let coverage_ref_init = coverage_ref_init.clone();
             let corpus_ref = corpus_ref.clone();
             let corpus_seen = corpus_seen.clone();
@@ -410,6 +479,7 @@ pub fn run_shrink_campaign(
                     cfg,
                     test_refs,
                     coverage_ref_runtime,
+                    coverage_ref_edge,
                     coverage_ref_init,
                     corpus_ref,
                     corpus_seen,
@@ -534,6 +604,11 @@ fn run_fuzz_worker(
     total_calls: Arc<AtomicUsize>,
     total_gas: Arc<AtomicUsize>,
 ) -> anyhow::Result<WorkerStopReason> {
+    // Edge mode judges novelty on control-flow markers; instruction coverage is
+    // rebuilt by replaying each newly-interesting sequence (see the `new_cov` hook).
+    // Read off this worker's VM — `combo` gives different workers different modes.
+    let edge_mode = vm.coverage_mode == evm::coverage::CoverageMode::Edge;
+
     let mut rng = ChaCha8Rng::seed_from_u64(worker.gen_dict.seed);
     let status_interval = Duration::from_secs(3); // Print status every 3 seconds
     let mut last_status = Instant::now();
@@ -544,8 +619,6 @@ fn run_fuzz_worker(
     let mut last_lcov_write = Instant::now();
 
     // Gas tracking for gas/s calculation 
-    let mut last_gas_update = Instant::now();
-    let mut last_gas_total: u64 = 0;
 
     // Per-worker test limit (each worker gets testLimit / nworkers)
     let num_workers = env.cfg.campaign_conf.workers as usize;
@@ -556,6 +629,8 @@ fn run_fuzz_worker(
     const COUNTER_SYNC_INTERVAL: usize = 100;
     let mut local_calls_pending: usize = 0;
     let mut local_gas_pending: usize = 0;
+    // High-water mark of `worker.total_gas` already published to the shared counter.
+    let mut last_gas_published: u64 = 0;
 
     // PERF: Pre-cache fuzzable functions and related data at worker startup
     // This avoids recomputing HashSets and filtering on every sequence generation
@@ -643,29 +718,11 @@ fn run_fuzz_worker(
             return Ok(WorkerStopReason::Stopped);
         }
 
-        // Print status periodically  - only worker 0 prints
+        // Status is printed by a dedicated thread in `run_campaign`, which reads only
+        // shared state. Doing it here coupled the status cadence to worker 0's loop
+        // and made gas/s report worker 0's local counter — so it read 0 whenever that
+        // one worker happened to be shrinking, regardless of the other workers.
         if worker.worker_id == 0 && last_status.elapsed() >= status_interval {
-            // Calculate gas/s (delta-based calculation)
-            let delta_time = last_gas_update.elapsed().as_secs();
-            let delta_gas = worker.total_gas.saturating_sub(last_gas_total);
-            let gas_per_second = if delta_time > 0 {
-                delta_gas / delta_time
-            } else {
-                0
-            };
-            last_gas_update = Instant::now();
-            last_gas_total = worker.total_gas;
-
-            // Use total calls from all workers for status
-            let global_calls = total_calls.load(Ordering::Relaxed);
-            print_status_worker(
-                env,
-                global_calls,
-                env.cfg.campaign_conf.test_limit,
-                gas_per_second,
-            );
-
-            // Debug: log dictionary size periodically
             tracing::debug!(
                 "Dictionary stats: dict_values={}, signed_dict_values={}, constants={}, whole_calls={}",
                 worker.gen_dict.dict_values.len(),
@@ -673,7 +730,6 @@ fn run_fuzz_worker(
                 worker.gen_dict.constants.values().map(|v| v.len()).sum::<usize>(),
                 worker.gen_dict.whole_calls.values().map(|v| v.len()).sum::<usize>(),
             );
-
             last_status = Instant::now();
         }
 
@@ -812,9 +868,14 @@ fn run_fuzz_worker(
         worker.ncallseqs += 1;
         worker.ncalls += tx_seq.len();
 
-        // PERF: Batch atomic counter updates to reduce cache line contention
+        // PERF: Batch atomic counter updates to reduce cache line contention.
+        // `worker.total_gas` is CUMULATIVE, so publish the delta since the last
+        // sync — adding the running total each time inflated the shared counter and
+        // made it unusable, which is why gas/s read worker 0's local field instead.
         local_calls_pending += tx_seq.len();
-        local_gas_pending += worker.total_gas as usize;
+        let gas_delta = worker.total_gas.saturating_sub(last_gas_published);
+        last_gas_published = worker.total_gas;
+        local_gas_pending += gas_delta as usize;
         if local_calls_pending >= COUNTER_SYNC_INTERVAL {
             total_calls.fetch_add(local_calls_pending, Ordering::Relaxed);
             total_gas.fetch_add(local_gas_pending, Ordering::Relaxed);
@@ -824,6 +885,28 @@ fn run_fuzz_worker(
 
         if new_cov {
             worker.new_coverage = true;
+
+            // Edge mode drives the search on markers, which carry no source mapping.
+            // Replay this one sequence in full mode so the instruction map — and so
+            // `cov:` and the source report — stay correct continuously rather than
+            // being reconstructed at shutdown. New coverage is rare by construction,
+            // so the cost is proportional to discoveries, not to transactions.
+            if edge_mode {
+                let mut replay_vm = initial_vm.clone();
+                replay_vm.set_coverage_mode(evm::coverage::CoverageMode::Full);
+                for tx in &tx_seq {
+                    if replay_vm
+                        .exec_tx_check_new_cov(
+                            tx,
+                            &env.coverage_ref_runtime,
+                            &env.codehash_map,
+                        )
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
 
             // Try to add to corpus first - only log if it's actually new
             // priority = ncallseqs + 1 (but ncallseqs already incremented above)
