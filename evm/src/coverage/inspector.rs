@@ -703,9 +703,6 @@ impl CombinedInspector {
     }
 }
 
-/// JUMPDEST opcode (0x5B) - jump target
-const OP_JUMPDEST: u8 = 0x5B;
-
 impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedInspector {
     fn step(&mut self, interp: &mut Interpreter<INTR>, context: &mut CTX) {
         // Delegate to cheatcode inspector for opcode tracking (warp/roll)
