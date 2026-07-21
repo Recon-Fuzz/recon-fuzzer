@@ -763,6 +763,10 @@ impl EvmState {
         // 2. Build EVM with Combined Inspector
         let mut inspector =
             crate::coverage::CombinedInspector::with_codehash_map(codehash_map.clone());
+        // This is the fuzzing hot path; without this the `coverageMode` setting
+        // (and `--fast`) reached only `exec_tx_with_cov` and silently did nothing
+        // to the campaign.
+        inspector.set_coverage_mode(self.coverage_mode);
         inspector.cheatcode.storage_layouts = self.storage_layouts.clone();
         inspector.cheatcode.available_layouts = self.available_layouts.clone();
 
@@ -897,6 +901,13 @@ impl EvmState {
         // result dimension unbounded: measured on Drips, 98% of corpus growth came from
         // OOG txs ending at ever-different PCs while instruction coverage stayed flat.
         let track_result = !matches!(tx_result, TxResult::ErrorOutOfGas);
+        // In edge mode the recorded key is a medusa marker, which already encodes
+        // how control reached the location AND how the frame exited (REVERT/RETURN
+        // markers). The result dimension is therefore redundant; the depth dimension
+        // degenerates to "marker never seen", which is exactly medusa's novelty rule
+        // (`newCoverage := previousVal == 0`).
+        let edge_mode = self.coverage_mode == crate::coverage::CoverageMode::Edge;
+        let track_result = track_result && !edge_mode;
         let mut has_new_coverage = false;
 
         if !inspector.touched.is_empty() {
@@ -929,6 +940,8 @@ impl EvmState {
                         let is_new = match contract_cov {
                             Some(cc) => match cc.get(&pc) {
                                 Some(&(depths, results)) => {
+                                    // Edge mode pins depth to 0, so `depth_bit` is
+                                    // always 1 and this reads as "marker never seen".
                                     let new_depth = (depths & depth_bit) == 0;
                                     let new_result =
                                         is_last_pc && track_result && (results & result_bit) == 0;

@@ -26,6 +26,8 @@ pub struct WorkerEnv {
     pub cfg: config::global::EConfig,
     pub test_refs: Vec<Arc<RwLock<EchidnaTest>>>,
     pub coverage_ref_runtime: Arc<RwLock<CoverageMap>>,
+    /// See [`crate::config::Env::coverage_ref_edge`].
+    pub coverage_ref_edge: Arc<RwLock<CoverageMap>>,
     pub coverage_ref_init: Arc<RwLock<CoverageMap>>,
     pub corpus_ref: Arc<RwLock<Vec<CorpusEntry>>>,
     pub corpus_seen: Arc<RwLock<std::collections::HashSet<u64>>>,
@@ -72,6 +74,7 @@ impl From<&Env> for WorkerEnv {
             cfg: env.cfg.clone(),
             test_refs: env.test_refs.clone(),
             coverage_ref_runtime: env.coverage_ref_runtime.clone(),
+            coverage_ref_edge: env.coverage_ref_edge.clone(),
             coverage_ref_init: env.coverage_ref_init.clone(),
             corpus_ref: env.corpus_ref.clone(),
             corpus_seen: env.corpus_seen.clone(),

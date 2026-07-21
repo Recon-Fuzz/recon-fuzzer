@@ -165,9 +165,18 @@ struct FuzzArgs {
     #[arg(long)]
     coverage_mode: Option<String>,
 
-    /// Fast mode: shorthand for --coverage-mode=branch (faster but less coverage granularity)
+    /// Fast mode: medusa-equivalent EDGE coverage. Records only frame entries, jump
+    /// landings and frame exits, so most opcodes cost two field writes. Instruction
+    /// coverage (and therefore `cov:` and the source report) is kept accurate by
+    /// replaying each newly-interesting sequence in full mode.
     #[arg(long)]
     fast: bool,
+
+    /// Combo mode: run half the workers on edge coverage and half on full. The two
+    /// novelty signals are independent but feed one shared corpus, so each half
+    /// explores what the other's metric is blind to.
+    #[arg(long)]
+    combo: bool,
 
     /// Enable shortcuts hoisting: run shortcut_* functions at startup to bootstrap corpus
     #[arg(long)]
@@ -758,7 +767,10 @@ fn run_fuzz(args: FuzzArgs) -> Result<()> {
         config.campaign_conf.coverage_mode = mode;
     }
     if args.fast {
-        config.campaign_conf.coverage_mode = "branch".to_string();
+        config.campaign_conf.coverage_mode = "edge".to_string();
+    }
+    if args.combo {
+        config.campaign_conf.coverage_mode = "combo".to_string();
     }
     if args.shortcuts {
         config.campaign_conf.shortcuts_enable = true;
@@ -2359,3 +2371,4 @@ fn generate_coverage_reports(
 
     Ok((lcov_path, html_path))
 }
+
