@@ -822,7 +822,9 @@ fn gen_single_delay<R: Rng>(
         let as_u64: u64 = picked.try_into().unwrap_or(u64::MAX);
         as_u64 % (max + 1)
     } else {
-        rng.gen_range(1..=max)
+        // `genDelay`'s randValue is `getRandomR (0, mv)` — the interval INCLUDES zero,
+        // which is what feeds `level`'s collapse-to-(0,0) rule.
+        rng.gen_range(0..=max)
     }
 }
 

@@ -19,6 +19,8 @@ use crate::cheatcodes::{CheatcodeInspector, CheatcodeState, HEVM_ADDRESS};
 
 /// JUMPI opcode (0x57) - conditional branch
 const OP_JUMPI: u8 = 0x57;
+/// JUMP opcode. With JUMPI, marks the frame so the NEXT opcode emits an edge.
+const OP_JUMP: u8 = 0x56;
 
 /// Known CBOR metadata prefixes in Solidity bytecode
 /// These mark the start of the metadata section which is identical
@@ -484,19 +486,64 @@ impl<CTX, INTR: InterpreterTypes> Inspector<CTX, INTR> for DeploymentPcCounter {
 /// Coverage tracking mode
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoverageMode {
-    /// Track every opcode (full coverage, slower)
+    /// Track every opcode as a point: `(codehash, pc, depth)`. Most granular,
+    /// but pays a map lookup and a `Vec` push on every instruction.
     Full,
-    /// Only track branch points: JUMPI and JUMPDEST (faster, less granular)
-    Branch,
+    /// Medusa-equivalent EDGE coverage. See [`edge`] for the encoding.
+    ///
+    /// Records only three events — frame entry, jump landing, frame exit — so
+    /// almost every opcode exits the hook after two field writes. An edge also
+    /// carries more information than a point: it distinguishes *which* branch
+    /// reached a block, where a bare `JUMPDEST` hit does not.
+    Edge,
 }
 
 impl CoverageMode {
     pub fn from_str(s: &str) -> Self {
         match s.to_lowercase().as_str() {
-            "branch" | "branches" | "fast" => CoverageMode::Branch,
+            "branch" | "branches" | "fast" | "edge" | "medusa" => CoverageMode::Edge,
             _ => CoverageMode::Full,
         }
     }
+}
+
+/// Edge-coverage markers, byte-identical to medusa's `fuzzing/coverage`.
+///
+/// A marker is a `u64` holding a source in the high 32 bits and a destination in
+/// the low 32: `ROTL64(source, 32) ^ dest`. Medusa records three kinds
+/// (`coverage_tracer.go` / `coverage_maps.go`):
+///
+/// - **frame entry** — `ENTER_MARKER_XOR -> first pc executed`
+/// - **jump landing** — `pc of the JUMP/JUMPI -> pc landed on`
+/// - **frame exit** — `pc of the exiting opcode -> REVERT_MARKER_XOR | RETURN_MARKER_XOR`
+///
+/// The XOR constants sit above 2^30 so they cannot collide with real program
+/// counters.
+pub mod edge {
+    pub const REVERT_MARKER_XOR: u64 = 0x40000000;
+    pub const RETURN_MARKER_XOR: u64 = 0x80000000;
+    pub const ENTER_MARKER_XOR: u64 = 0xC0000000;
+
+    /// `ROTL64(source, 32) ^ dest`, medusa's marker encoding.
+    #[inline(always)]
+    pub fn marker(source: u64, dest: u64) -> u64 {
+        source.rotate_left(32) ^ dest
+    }
+}
+
+/// Per-call-frame state for [`CoverageMode::Edge`], mirroring medusa's
+/// `coverageTracerCallFrameState`. Indexed by call depth, as medusa indexes
+/// `callFrameStates[callDepth]`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EdgeFrame {
+    /// False until the frame's first opcode, which emits the entry marker.
+    pub initialized: bool,
+    /// Whether the previous opcode in this frame was a JUMP or JUMPI.
+    pub just_jumped: bool,
+    /// PC of the previous opcode in this frame.
+    pub last_pc: u64,
+    /// Contract key for this frame, resolved once on the first opcode.
+    pub codehash: B256,
 }
 
 /// Initial capacity for touched Vec - avoids reallocation for most transactions
@@ -538,6 +585,10 @@ pub struct CombinedInspector {
     pub created_addresses: Vec<Address>,
     /// Coverage mode: Full (every opcode) or Branch (only JUMPI/JUMPDEST)
     pub coverage_mode: CoverageMode,
+
+    /// Per-frame state for [`CoverageMode::Edge`], indexed by call depth.
+    /// Grown on demand; never shrunk, so a deep sequence pays the allocation once.
+    pub edge_frames: Vec<EdgeFrame>,
     /// Stack of codehashes for nested CREATE contexts
     /// When CREATE is called, we compute and push the init code's codehash
     /// This ensures we track the correct codehash during constructor execution
@@ -562,7 +613,8 @@ impl CombinedInspector {
             metadata_to_codehash: std::sync::Arc::new(parking_lot::RwLock::new(FxHashMap::default())),
             cheatcode: CheatcodeInspector::new(),
             created_addresses: Vec::new(),
-            coverage_mode: CoverageMode::Full, // Default to full coverage
+            coverage_mode: CoverageMode::Full,
+            edge_frames: Vec::new(),
             create_codehash_stack: Vec::new(),
         }
     }
@@ -582,11 +634,12 @@ impl CombinedInspector {
             cheatcode: CheatcodeInspector::new(),
             created_addresses: Vec::new(),
             coverage_mode: CoverageMode::Full,
+            edge_frames: Vec::new(),
             create_codehash_stack: Vec::new(),
         }
     }
 
-    /// Set coverage mode (Full or Branch)
+    /// Set coverage mode (Full or Edge)
     pub fn set_coverage_mode(&mut self, mode: CoverageMode) {
         self.coverage_mode = mode;
     }
@@ -650,9 +703,6 @@ impl CombinedInspector {
     }
 }
 
-/// JUMPDEST opcode (0x5B) - jump target
-const OP_JUMPDEST: u8 = 0x5B;
-
 impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedInspector {
     fn step(&mut self, interp: &mut Interpreter<INTR>, context: &mut CTX) {
         // Delegate to cheatcode inspector for opcode tracking (warp/roll)
@@ -665,11 +715,38 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedIn
         let bytecode = interp.bytecode.bytecode_slice();
         let opcode = if pc < bytecode.len() { bytecode[pc] } else { 0 };
 
-        // FAST PATH: In branch mode, skip non-branch opcodes entirely
-        // This provides significant speedup by avoiding codehash lookup for most opcodes
-        if self.coverage_mode == CoverageMode::Branch {
-            // Only track JUMPI (conditional branch) and JUMPDEST (branch target)
-            if opcode != OP_JUMPI && opcode != OP_JUMPDEST {
+        // EDGE MODE: medusa's `OnOpcode`, byte for byte.
+        //
+        //   initialized := frame.initialized;  justJumped := frame.justJumped
+        //   lastPC := frame.lastPC
+        //   frame.lastPC = pc;  frame.justJumped = op == JUMP || op == JUMPI
+        //   if !initialized      -> marker = ENTER_MARKER_XOR -> pc ; frame.initialized = true
+        //   else if justJumped   -> marker = lastPC -> pc
+        //   else                 -> return
+        //
+        // The `else -> return` is the whole speedup: almost every opcode leaves
+        // after two field writes, with no codehash lookup and no `touched` push.
+        let mut edge_marker = 0u64;
+        if self.coverage_mode == CoverageMode::Edge {
+            let depth = self.call_depth as usize;
+            if self.edge_frames.len() <= depth {
+                self.edge_frames.resize(depth + 1, EdgeFrame::default());
+            }
+            let frame = &mut self.edge_frames[depth];
+
+            let was_initialized = frame.initialized;
+            let just_jumped = frame.just_jumped;
+            let last_pc = frame.last_pc;
+
+            frame.last_pc = pc as u64;
+            frame.just_jumped = opcode == OP_JUMP || opcode == OP_JUMPI;
+
+            if !was_initialized {
+                frame.initialized = true;
+                edge_marker = edge::marker(edge::ENTER_MARKER_XOR, pc as u64);
+            } else if just_jumped {
+                edge_marker = edge::marker(last_pc, pc as u64);
+            } else {
                 return;
             }
         }
@@ -739,7 +816,15 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedIn
         };
 
         // PERF: Use push instead of insert - deduplication happens at end of tx
-        self.touched.push((codehash, pc, depth));
+        if self.coverage_mode == CoverageMode::Edge {
+            // Edge mode records the MARKER in the slot that holds a pc in Full
+            // mode. Depth is not part of medusa's model — an edge already encodes
+            // where control came from — so it is pinned to 0.
+            self.edge_frames[self.call_depth as usize].codehash = codehash;
+            self.touched.push((codehash, edge_marker as usize, 0));
+        } else {
+            self.touched.push((codehash, pc, depth));
+        }
     }
 
     fn step_end(&mut self, interp: &mut Interpreter<INTR>, context: &mut CTX) {
@@ -1004,6 +1089,39 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedIn
     fn call_end(&mut self, context: &mut CTX, inputs: &CallInputs, outcome: &mut CallOutcome) {
         // Resolve a pending pranked value transfer (no-op unless one is pending).
         self.cheatcode.finish_prank_value_transfer(context, inputs, outcome);
+
+        // Edge mode: medusa's `OnExit` records how the frame left —
+        // `lastPC -> REVERT_MARKER_XOR` or `lastPC -> RETURN_MARKER_XOR`. Skipped
+        // for a frame that never executed an opcode, where `lastPC`/codehash are
+        // unset (medusa guards on `initialized` for the same reason).
+        if self.coverage_mode == CoverageMode::Edge {
+            let depth = self.call_depth as usize;
+            if let Some(frame) = self.edge_frames.get(depth).copied() {
+                // An out-of-gas frame stops wherever the gas happened to run out,
+                // so `last_pc` is arbitrary and every such exit would mint a marker
+                // that has never been seen — an unbounded novelty source, the same
+                // one already excluded from the result dimension.
+                let out_of_gas = matches!(
+                    outcome.result.result,
+                    InstructionResult::OutOfGas
+                        | InstructionResult::MemoryOOG
+                        | InstructionResult::MemoryLimitOOG
+                        | InstructionResult::PrecompileOOG
+                        | InstructionResult::InvalidOperandOOG
+                );
+                if frame.initialized && !out_of_gas {
+                    let xor = if outcome.result.result.is_revert() {
+                        edge::REVERT_MARKER_XOR
+                    } else {
+                        edge::RETURN_MARKER_XOR
+                    };
+                    let marker = edge::marker(frame.last_pc, xor);
+                    self.touched.push((frame.codehash, marker as usize, 0));
+                }
+                // The slot is reused by the next frame at this depth.
+                self.edge_frames[depth] = EdgeFrame::default();
+            }
+        }
 
         // Cheap any-depth assertion-failure detection. Both flags are sticky
         // for the tx — once set they stay set. Cost: at most a 4-byte selector
@@ -1459,10 +1577,10 @@ mod tests {
 
     #[test]
     fn test_coverage_mode_from_str() {
-        assert_eq!(CoverageMode::from_str("branch"), CoverageMode::Branch);
-        assert_eq!(CoverageMode::from_str("branches"), CoverageMode::Branch);
-        assert_eq!(CoverageMode::from_str("fast"), CoverageMode::Branch);
-        assert_eq!(CoverageMode::from_str("BRANCH"), CoverageMode::Branch);
+        assert_eq!(CoverageMode::from_str("branch"), CoverageMode::Edge);
+        assert_eq!(CoverageMode::from_str("branches"), CoverageMode::Edge);
+        assert_eq!(CoverageMode::from_str("fast"), CoverageMode::Edge);
+        assert_eq!(CoverageMode::from_str("BRANCH"), CoverageMode::Edge);
         assert_eq!(CoverageMode::from_str("full"), CoverageMode::Full);
         assert_eq!(CoverageMode::from_str("anything_else"), CoverageMode::Full);
     }

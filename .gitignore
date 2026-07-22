@@ -36,3 +36,5 @@ Thumbs.db
 
 # e2e tests
 e2e-tests/
+# Local planning notes — not published
+issues/

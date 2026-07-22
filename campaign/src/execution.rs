@@ -700,6 +700,10 @@ pub fn execute_sequence_worker_with_checkpoints(
     adaptive_check_enabled: bool,
     check_interval: usize,
 ) -> anyhow::Result<((Vec<TxResult>, bool), bool)> {
+    // Per-worker, read off the VM: in combo mode different workers run different
+    // modes, so a global config lookup would be wrong.
+    let edge_mode = vm.coverage_mode == evm::coverage::CoverageMode::Edge;
+
     let mut results = Vec::with_capacity(tx_seq.len());
     let mut new_coverage = false;
     let mut executed_so_far: Vec<Tx> = Vec::new();
@@ -753,7 +757,20 @@ pub fn execute_sequence_worker_with_checkpoints(
             // immutable copy via refcount bump rather than deep-cloning.
             // Shrink replay paths install the failing test's frozen dict
             // snapshot directly onto `vm.generate_calls_context` instead.
-            let dict_arc = std::sync::Arc::new(worker.gen_dict.clone());
+            // Deep-clone the dictionary ONLY when it has actually changed since the
+            // last sequence. The dictionary grows all campaign, so cloning it every
+            // sequence made total work quadratic in elapsed time — the cause of
+            // throughput decaying as 1/t while Echidna (persistent structures, O(1)
+            // sharing) stays flat.
+            let version = worker.gen_dict.version;
+            let dict_arc = match &worker.dict_snapshot {
+                Some((v, arc)) if *v == version => arc.clone(),
+                _ => {
+                    let arc = std::sync::Arc::new(worker.gen_dict.clone());
+                    worker.dict_snapshot = Some((version, arc.clone()));
+                    arc
+                }
+            };
             Some((fuzzable_funcs, dict_arc))
         }
     } else {
@@ -786,7 +803,10 @@ pub fn execute_sequence_worker_with_checkpoints(
         let (result, local_cov) =
             vm.exec_tx_check_new_cov(
                 tx,
-                &env.coverage_ref_runtime,
+                // Edge mode judges novelty on markers, which live in their own map;
+                // `coverage_ref_runtime` stays a pure instruction map so `cov:` and
+                // the source report are correct at all times.
+                if edge_mode { &env.coverage_ref_edge } else { &env.coverage_ref_runtime },
                 &env.codehash_map,
             )?;
 
@@ -907,6 +927,10 @@ pub fn execute_sequence_worker(
     env: &WorkerEnv,
     worker: &mut WorkerState,
 ) -> anyhow::Result<(Vec<TxResult>, bool)> {
+    // Per-worker, read off the VM: in combo mode different workers run different
+    // modes, so a global config lookup would be wrong.
+    let edge_mode = vm.coverage_mode == evm::coverage::CoverageMode::Edge;
+
     let mut results = Vec::with_capacity(tx_seq.len());
     let mut new_coverage = false;
     let mut executed_so_far: Vec<Tx> = Vec::new();
@@ -939,7 +963,20 @@ pub fn execute_sequence_worker(
         if fuzzable_funcs.is_empty() {
             None
         } else {
-            let dict_arc = std::sync::Arc::new(worker.gen_dict.clone());
+            // Deep-clone the dictionary ONLY when it has actually changed since the
+            // last sequence. The dictionary grows all campaign, so cloning it every
+            // sequence made total work quadratic in elapsed time — the cause of
+            // throughput decaying as 1/t while Echidna (persistent structures, O(1)
+            // sharing) stays flat.
+            let version = worker.gen_dict.version;
+            let dict_arc = match &worker.dict_snapshot {
+                Some((v, arc)) if *v == version => arc.clone(),
+                _ => {
+                    let arc = std::sync::Arc::new(worker.gen_dict.clone());
+                    worker.dict_snapshot = Some((version, arc.clone()));
+                    arc
+                }
+            };
             Some((fuzzable_funcs, dict_arc))
         }
     } else {
@@ -972,7 +1009,7 @@ pub fn execute_sequence_worker(
         // Execute with local coverage tracking
         let (result, local_cov) = vm.exec_tx_check_new_cov(
             tx,
-            &env.coverage_ref_runtime,
+            if edge_mode { &env.coverage_ref_edge } else { &env.coverage_ref_runtime },
             &env.codehash_map,
         )?;
 

@@ -252,6 +252,7 @@ mod tests {
             test_type: &TestType::PropertyTest {
                 name: "property_totalSupply".into(),
                 addr: Address::ZERO,
+                goal: crate::testing::verdict::PropertyGoal::ReturnsTrue,
             },
             value: &TestValue::BoolValue(false),
             reproducer: &txs,
@@ -332,6 +333,7 @@ mod tests {
             test_type: &TestType::PropertyTest {
                 name: "prop".into(),
                 addr: Address::ZERO,
+                goal: crate::testing::verdict::PropertyGoal::ReturnsTrue,
             },
             value: &TestValue::BoolValue(false),
             reproducer: &txs,
@@ -357,6 +359,7 @@ mod tests {
             test_type: &TestType::PropertyTest {
                 name: "prop".into(),
                 addr: Address::ZERO,
+                goal: crate::testing::verdict::PropertyGoal::ReturnsTrue,
             },
             value: &TestValue::BoolValue(false),
             reproducer: &[tx],
@@ -385,6 +388,7 @@ mod tests {
             test_type: &TestType::PropertyTest {
                 name: "prop".into(),
                 addr: Address::ZERO,
+                goal: crate::testing::verdict::PropertyGoal::ReturnsTrue,
             },
             value: &TestValue::BoolValue(false),
             reproducer: &[tx],
@@ -414,6 +418,7 @@ mod tests {
             test_type: &TestType::PropertyTest {
                 name: "prop".into(),
                 addr: Address::ZERO,
+                goal: crate::testing::verdict::PropertyGoal::ReturnsTrue,
             },
             value: &TestValue::BoolValue(false),
             reproducer: &[tx],
@@ -446,6 +451,7 @@ mod tests {
             test_type: &TestType::PropertyTest {
                 name: "prop".into(),
                 addr: Address::ZERO,
+                goal: crate::testing::verdict::PropertyGoal::ReturnsTrue,
             },
             value: &TestValue::BoolValue(false),
             reproducer: &txs,
@@ -475,6 +481,7 @@ mod tests {
             test_type: &TestType::PropertyTest {
                 name: "prop".into(),
                 addr: Address::ZERO,
+                goal: crate::testing::verdict::PropertyGoal::ReturnsTrue,
             },
             value: &TestValue::BoolValue(false),
             reproducer: &txs,

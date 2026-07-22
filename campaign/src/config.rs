@@ -37,6 +37,12 @@ pub struct Env {
     /// Coverage map for runtime
     pub coverage_ref_runtime: Arc<RwLock<CoverageMap>>,
 
+    /// Edge-coverage markers, used ONLY to drive novelty in
+    /// [`evm::coverage::CoverageMode::Edge`]. Instruction coverage stays in
+    /// `coverage_ref_runtime` so `cov:` and the source report remain meaningful
+    /// regardless of which mode the campaign runs in.
+    pub coverage_ref_edge: Arc<RwLock<CoverageMap>>,
+
     /// Corpus (shared transaction sequences with their discovery priority)
     /// Priority = ncallseqs when the sequence was discovered 
     /// Uses Arc<Vec<Tx>> for cheap cloning during corpus mutation selection
@@ -139,6 +145,7 @@ impl Env {
             test_refs: Vec::new(),
             coverage_ref_init: Arc::new(RwLock::new(Default::default())),
             coverage_ref_runtime: Arc::new(RwLock::new(Default::default())),
+            coverage_ref_edge: Arc::new(RwLock::new(Default::default())),
             corpus_ref: Arc::new(RwLock::new(Vec::new())), // Vec<(priority, txs)>
             corpus_seen: Arc::new(RwLock::new(std::collections::HashSet::new())),
             codehash_map: Arc::new(RwLock::new(codehash_map)),

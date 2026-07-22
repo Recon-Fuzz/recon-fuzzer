@@ -2,46 +2,10 @@
 
 use alloy_primitives::{Address, I256};
 
+use super::verdict::{self, Outcome, PropertyGoal};
 use super::types::{CallTestPredicate, EchidnaTest, TestState, TestType, TestValue};
 use evm::exec::EvmState;
 use evm::types::{Tx, TxResult};
-
-/// Response from calling an echidna test function
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CallRes {
-    /// Returned true
-    ResTrue,
-    /// Returned false
-    ResFalse,
-    /// Reverted
-    ResRevert,
-    /// Other result
-    ResOther,
-}
-
-/// Classify VM result into CallRes
-pub fn classify_result(result: &TxResult, return_data: &[u8]) -> CallRes {
-    match result {
-        TxResult::Stop | TxResult::ReturnTrue => {
-            // Check if return data encodes true or false
-            if return_data.len() >= 32 {
-                let last_byte = return_data[31];
-                if last_byte == 1 {
-                    CallRes::ResTrue
-                } else if last_byte == 0 {
-                    CallRes::ResFalse
-                } else {
-                    CallRes::ResOther
-                }
-            } else {
-                CallRes::ResOther
-            }
-        }
-        TxResult::ReturnFalse => CallRes::ResFalse,
-        TxResult::ErrorRevert => CallRes::ResRevert,
-        _ => CallRes::ResOther,
-    }
-}
 
 /// Check an echidna test after executing a transaction sequence
 pub fn check_etest(
@@ -55,7 +19,9 @@ pub fn check_etest(
             Ok((TestValue::BoolValue(true), TxResult::Stop))
         }
 
-        TestType::PropertyTest { name, addr } => check_property(vm, name, *addr, sender),
+        TestType::PropertyTest { name, addr, goal } => {
+            check_property(vm, name, *addr, sender, *goal)
+        }
 
         TestType::OptimizationTest { name, addr } => check_optimization(vm, name, *addr, sender),
 
@@ -79,17 +45,8 @@ pub fn check_call_test_predicate(
             // specific AssertionTests for each function.
             // This ensures that if counter_setNumber(22) triggers Panic(1), only the
             // counter_setNumber AssertionTest fails, while AssertionFailed(..) passes.
-            let logs = vm.get_last_logs();
-            let has_assertion_event = logs.iter().any(|log| {
-                if let Some(topic) = log.topics().first() {
-                    // AssertionFailed(string) selector: keccak256("AssertionFailed(string)")
-                    *topic
-                        == alloy_primitives::B256::from(hex_literal::hex!(
-                            "b42604cb1052b6c312aa2193cb523f39d846b04f7988352656360c441c888806"
-                        ))
-                } else {
-                    false
-                }
+            let has_assertion_event = vm.get_last_logs().iter().any(|log| {
+                log.topics().first().is_some_and(|t| *t == ASSERTION_FAILED_TOPIC)
             });
 
             if has_assertion_event {
@@ -113,49 +70,122 @@ pub fn check_call_test_predicate(
     }
 }
 
-/// Check a property test
-/// Calls the echidna_ function and checks if it returns true
+/// Check a property test by calling the property function and applying Echidna's
+/// property-mode rules. All the decision logic lives in [`verdict`], which is pure;
+/// this function only executes the call and observes the outcome.
+///
+/// Assertion failures are NOT consulted here — `assert(false)` anywhere is the job of
+/// assertion mode, which covers every mutating function regardless of its name.
 fn check_property(
     vm: &mut EvmState,
     name: &str,
     addr: Address,
     sender: Address,
+    goal: PropertyGoal,
 ) -> anyhow::Result<(TestValue, TxResult)> {
-    // Create a transaction to call the property function
+    // Upstream's `checkProperty` is
+    // `case vm.result of Just (VMSuccess _) -> evaluate; _ -> pass` — a property is
+    // evaluated only when the sequence's LAST transaction succeeded, and `Nothing`
+    // takes the passing branch too. Read before `exec_tx` overwrites `last_result`
+    // with the property call's own result.
+    let last_tx_succeeded = matches!(
+        vm.last_result,
+        Some(revm::context_interface::result::ExecutionResult::Success { .. })
+    );
+
     let tx = Tx::call(name, vec![], sender, addr, (0, 0));
-
-    tracing::debug!(
-        "check_property: calling {}() at {:?} from {:?}",
-        name,
-        addr,
-        sender
-    );
-
-    // Execute the test call
     let result = vm.exec_tx(&tx)?;
-
-    // Check result
     let output = vm.get_last_output();
-    tracing::debug!(
-        "check_property({}) result={:?}, output_len={}, output=0x{}, last_result={:?}",
-        name,
-        result,
-        output.len(),
-        if output.len() <= 64 {
-            alloy_primitives::hex::encode(&output)
-        } else {
-            format!("{}...", alloy_primitives::hex::encode(&output[..32]))
-        },
-        vm.last_result
-    );
-    let call_res = classify_result(&result, &output);
-    tracing::debug!("check_property({}) call_res={:?}", name, call_res);
 
-    // Pass if returns true (and didn't revert)
-    let passed = matches!(call_res, CallRes::ResTrue);
+    let outcome = match result {
+        TxResult::ErrorRevert => Outcome::Reverted,
+        TxResult::Stop | TxResult::ReturnTrue | TxResult::ReturnFalse => {
+            Outcome::classify_success(&output)
+        }
+        _ => Outcome::Other,
+    };
+    let passed = verdict::property_passed(goal, last_tx_succeeded, outcome);
+
+    tracing::debug!(
+        "check_property({name}) goal={goal:?} outcome={outcome:?} \
+         last_tx_succeeded={last_tx_succeeded} -> passed={passed}"
+    );
 
     Ok((TestValue::BoolValue(passed), result))
 }
+
+/// The assertion-failure signals recon-fuzzer extracts from a call.
+///
+/// Mirrors `Echidna.Test.checkStatefulAssertion`'s `isAssertionFailure` + `eventFailure`.
+/// Upstream decodes the assert panic from the OUTER frame only
+/// (`Echidna.Events.decodeRevert` feeding `checkPanicEvent "1"`); honoring nested frames
+/// here is a deliberate superset — see [`AssertionSignals::any`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AssertionSignals {
+    /// INVALID / `0xfe` opcode, or an unknown opcode, in the outer frame or a sub-call.
+    pub invalid_opcode: bool,
+    /// `Panic(0x01)` revert data, in the outer frame or a sub-call.
+    pub assert_panic: bool,
+    /// An `AssertionFailed(string)` event anywhere in the call tree. Upstream matches
+    /// this event from any frame too (`Echidna.Events.extractEvents` walks the trace
+    /// forest), so this one is straight parity.
+    pub assertion_event: bool,
+}
+
+impl AssertionSignals {
+    /// Whether any signal fired.
+    ///
+    /// DELIBERATE DEVIATION FROM UPSTREAM: `assert_panic` and `invalid_opcode` here
+    /// include sub-call frames, where upstream inspects only the outer frame. This is a
+    /// superset — it catches an assert that fires inside a helper the target calls,
+    /// which upstream misses — and is retained knowingly rather than "fixed" back.
+    pub fn any(&self) -> bool {
+        self.invalid_opcode || self.assert_panic || self.assertion_event
+    }
+}
+
+/// Extract the assertion-failure signals from the last executed call.
+///
+/// Single source of truth for the assertion-test path. Mirrors `Echidna.Test.checkStatefulAssertion`'s `isAssertionFailure` + `eventFailure`,
+/// with the documented nested-frame superset described on [`AssertionSignals::any`].
+pub fn extract_assertion_signals(vm: &EvmState) -> AssertionSignals {
+    use revm::context_interface::result::{ExecutionResult, HaltReason};
+
+    let invalid_opcode = vm.last_nested_invalid_fe
+        || matches!(
+            vm.last_result,
+            Some(ExecutionResult::Halt {
+                reason: HaltReason::InvalidFEOpcode | HaltReason::OpcodeNotFound,
+                ..
+            })
+        );
+
+    let assert_panic = vm.last_nested_panic_1
+        || matches!(
+            &vm.last_result,
+            Some(ExecutionResult::Revert { output, .. })
+                if output.len() >= 4 + 32
+                    && output[..4] == hex_literal::hex!("4e487b71")
+                    // Panic code 1 = assertion failure
+                    && output[4..][31] == 1
+        );
+
+    let assertion_event = vm.get_last_logs().iter().any(|log| {
+        log.topics().first().is_some_and(|t| *t == ASSERTION_FAILED_TOPIC)
+    });
+
+    AssertionSignals {
+        invalid_opcode,
+        assert_panic,
+        assertion_event,
+    }
+}
+
+/// `keccak256("AssertionFailed(string)")`
+const ASSERTION_FAILED_TOPIC: alloy_primitives::B256 =
+    alloy_primitives::B256::new(hex_literal::hex!(
+        "b42604cb1052b6c312aa2193cb523f39d846b04f7988352656360c441c888806"
+    ));
 
 /// Check an optimization test
 /// Calls the function and extracts the int256 return value
@@ -216,67 +246,13 @@ pub fn check_assertion(
     let is_correct_addr = vm.get_last_call_target() == Some(addr);
     let is_correct_target = is_correct_fn && is_correct_addr;
 
-    // Check for invalid opcode (0xfe commonly used for assertions). Also true
-    // if any *sub-call* halted with INVALID — flag is set in the inspector's
-    // `call_end` so we catch nested cases that the outer `last_result` hides.
-    let is_assertion_failure = vm.last_nested_invalid_fe
-        || matches!(
-            vm.last_result,
-            Some(revm::context_interface::result::ExecutionResult::Halt {
-                reason: revm::context_interface::result::HaltReason::InvalidFEOpcode
-                    | revm::context_interface::result::HaltReason::OpcodeNotFound,
-                ..
-            })
-        );
-
-    // Check for Panic(1) (assert false) in Revert data — outer frame OR any
-    // sub-call (nested flag captured per-frame in the inspector).
-    let panic_1 = vm.last_nested_panic_1
-        || if let Some(revm::context_interface::result::ExecutionResult::Revert { output, .. }) =
-            &vm.last_result
-        {
-            if output.len() >= 4 + 32 {
-                let selector = &output[..4];
-                if selector == hex_literal::hex!("4e487b71") {
-                    let code = &output[4..];
-                    code[31] == 1 // Panic code 1 = assertion failure
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-    // Check for AssertionFailed(string) event
-    let logs = vm.get_last_logs();
-    let has_assertion_event = logs.iter().any(|log| {
-        if let Some(topic) = log.topics().first() {
-            // keccak256("AssertionFailed(string)")
-            *topic
-                == alloy_primitives::B256::from(hex_literal::hex!(
-                    "b42604cb1052b6c312aa2193cb523f39d846b04f7988352656360c441c888806"
-                ))
-        } else {
-            false
-        }
-    });
-
-    let is_failure = is_assertion_failure || panic_1 || has_assertion_event;
+    let signals = extract_assertion_signals(vm);
+    let is_failure = signals.any();
 
     tracing::debug!(
-        "check_assertion: fn={}, is_correct_fn={}, is_correct_addr={}, is_assertion_failure={}, panic_1={}, has_assertion_event={}, is_failure={}, is_correct_target={}, last_result={:?}",
-        signature.0,
-        is_correct_fn,
-        is_correct_addr,
-        is_assertion_failure,
-        panic_1,
-        has_assertion_event,
-        is_failure,
-        is_correct_target,
-        vm.last_result.as_ref().map(|r| format!("{:?}", r).chars().take(150).collect::<String>())
+        "check_assertion: fn={} is_correct_fn={is_correct_fn} is_correct_addr={is_correct_addr} \
+         signals={signals:?} is_failure={is_failure}",
+        signature.0
     );
 
     // Test fails only if the correct target was called AND an assertion failure occurred

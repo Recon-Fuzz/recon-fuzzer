@@ -176,8 +176,17 @@ pub struct GenDict {
     /// Using Vec instead of HashSet since DynSolValue doesn't impl Hash
     pub constants: FxHashMap<ValueKind, Vec<DynSolValue>>,
 
-    /// Complete calls seen during fuzzing, for replay
+    /// Complete calls seen during fuzzing, for replay. Deduplicated via
+    /// [`GenDict::seen_calls`] so it saturates rather than growing with campaign
+    /// duration (Echidna keeps these in a `Set`).
     pub whole_calls: FxHashMap<String, Vec<SolCall>>,
+
+    /// Hashes of the calls already in `whole_calls`, so `add_call` is idempotent.
+    pub seen_calls: rustc_hash::FxHashSet<u64>,
+
+    /// Bumped on every mutation. Lets a worker reuse its `Arc<GenDict>` snapshot
+    /// across sequences instead of deep-cloning an unchanged dictionary.
+    pub version: u64,
 
     /// RNG seed
     pub seed: u64,
@@ -220,6 +229,8 @@ impl Default for GenDict {
             dict_freq: 0.40, // 40% dictionary, 60% synthesis
             constants: FxHashMap::default(),
             whole_calls: FxHashMap::default(),
+            seen_calls: rustc_hash::FxHashSet::default(),
+            version: 0,
             seed: 0,
             return_types: FxHashMap::default(),
             dict_values: CachedSet::new(),
@@ -230,6 +241,19 @@ impl Default for GenDict {
             optimization_hot_signed_values: BTreeSet::new(),
         }
     }
+}
+
+/// Hash a call by its signature plus the debug rendering of each argument.
+/// `DynSolValue` implements neither `Hash` nor `Ord`, and its `Debug` output is
+/// injective over the variants the fuzzer produces, so this is a sound identity.
+fn hash_sol_call(sig: &str, call: &SolCall) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    sig.hash(&mut h);
+    for v in &call.1 {
+        format!("{v:?}").hash(&mut h);
+    }
+    h.finish()
 }
 
 impl GenDict {
@@ -391,56 +415,68 @@ impl GenDict {
     }
     
     /// Add a numeric constant and its variants to the dictionary
-    pub fn add_numeric_constant(&mut self, n: i128) {
+    /// Returns whether anything was actually inserted, so callers can avoid
+    /// invalidating the per-sequence dictionary snapshot on a no-op.
+    pub fn add_numeric_constant(&mut self, n: i128) -> bool {
         // Skip if base value already known — variants were generated on first insertion
         if let Ok(base) = I256::try_from(n) {
             if self.signed_dict_values.contains(&base) {
-                return;
+                return false;
             }
         }
+        let mut changed = false;
         // Inline make_num_values to avoid Vec<I256> allocation on the hot path
         let neg_n = n.saturating_neg();
         for &range_n in &[n, neg_n] {
             for offset in -3i128..=3 {
                 if let Ok(val) = I256::try_from(range_n.saturating_add(offset)) {
-                    self.signed_dict_values.insert(val);
+                    changed |= self.signed_dict_values.insert(val);
                     if val >= I256::ZERO {
                         if let Ok(unsigned) = val.try_into() {
-                            self.dict_values.insert(unsigned);
+                            changed |= self.dict_values.insert(unsigned);
                         }
                     }
                 }
             }
         }
+        if changed {
+            self.version = self.version.wrapping_add(1);
+        }
+        changed
     }
 
     /// Add constants to the dictionary
     /// Updates both constants map, dict_values set, and signed_dict_values
     /// Also generates ±N and ±N±3 variants for numeric constants
     pub fn add_constants(&mut self, values: impl IntoIterator<Item = DynSolValue>) {
+        // Bumping the version unconditionally would invalidate every worker's
+        // dictionary snapshot on every call — and `add_value` runs many times per
+        // transaction — which reinstates the per-sequence deep clone this exists to
+        // avoid. Only a real insertion counts.
+        let mut changed = false;
         for val in values {
             // Also add to dict_values if it's a numeric type
             // AND generate signed variants with make_num_values
             match &val {
                 DynSolValue::Uint(u, _) => {
-                    self.dict_values.insert(*u);
+                    changed |= self.dict_values.insert(*u);
                     // Generate signed variants if value fits in i128
                     if *u <= U256::from(i128::MAX as u128) {
                         let n = u.try_into().unwrap_or(0i128);
-                        self.add_numeric_constant(n);
+                        changed |= self.add_numeric_constant(n);
                     }
                 }
                 DynSolValue::Int(i, _) => {
                     // Add to signed dict
-                    self.signed_dict_values.insert(*i);
+                    changed |= self.signed_dict_values.insert(*i);
                     // Also generate variants
                     if let Ok(n) = i128::try_from(*i) {
-                        self.add_numeric_constant(n);
+                        changed |= self.add_numeric_constant(n);
                     }
                     // Add unsigned abs if positive
                     if *i >= I256::ZERO {
                         if let Ok(unsigned) = (*i).try_into() {
-                            self.dict_values.insert(unsigned);
+                            changed |= self.dict_values.insert(unsigned);
                         }
                     }
                 }
@@ -449,9 +485,13 @@ impl GenDict {
 
             let kind = ValueKind::from_value(&val);
             let vec = self.constants.entry(kind).or_default();
-            if vec.len() < 200 {
+            if vec.len() < 200 && !vec.contains(&val) {
                 vec.push(val);
+                changed = true;
             }
+        }
+        if changed {
+            self.version = self.version.wrapping_add(1);
         }
     }
 
@@ -460,7 +500,14 @@ impl GenDict {
         self.add_constants(std::iter::once(val));
     }
 
-    /// Add a call to the dictionary
+    /// Add a call to the dictionary, ignoring one already recorded.
+    ///
+    /// Echidna stores these as `Map SolSignature (Set SolCall)` (`Echidna.ABI`), so its
+    /// dictionary SATURATES at the number of distinct calls. Storing duplicates instead
+    /// makes the dictionary grow linearly with campaign duration; since the dictionary is
+    /// snapshotted per sequence, that turns total work quadratic in elapsed time and
+    /// throughput decays as 1/t. `DynSolValue` implements neither `Hash` nor `Ord`, so
+    /// membership is keyed on a hash of the call's canonical rendering instead.
     pub fn add_call(&mut self, call: SolCall) {
         let mut sig = String::with_capacity(call.0.len() + 32);
         sig.push_str(&call.0);
@@ -472,7 +519,12 @@ impl GenDict {
             sig.push_str(v.sol_type_name().as_deref().unwrap_or(""));
         }
         sig.push(')');
+
+        if !self.seen_calls.insert(hash_sol_call(&sig, &call)) {
+            return;
+        }
         self.whole_calls.entry(sig).or_default().push(call);
+        self.version = self.version.wrapping_add(1);
     }
 
     /// Add calls to the dictionary

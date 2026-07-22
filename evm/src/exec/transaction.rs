@@ -763,6 +763,10 @@ impl EvmState {
         // 2. Build EVM with Combined Inspector
         let mut inspector =
             crate::coverage::CombinedInspector::with_codehash_map(codehash_map.clone());
+        // This is the fuzzing hot path; without this the `coverageMode` setting
+        // (and `--fast`) reached only `exec_tx_with_cov` and silently did nothing
+        // to the campaign.
+        inspector.set_coverage_mode(self.coverage_mode);
         inspector.cheatcode.storage_layouts = self.storage_layouts.clone();
         inspector.cheatcode.available_layouts = self.available_layouts.clone();
 
@@ -892,6 +896,18 @@ impl EvmState {
 
         // 3. Check for new coverage - ONLY take write lock if there's actually new coverage
         let result_bit = 1u64 << tx_result.to_bit_index();
+        // An out-of-gas tx stops wherever the gas happened to run out, so its terminal
+        // PC carries no information about reaching new behaviour. Counting it makes the
+        // result dimension unbounded: measured on Drips, 98% of corpus growth came from
+        // OOG txs ending at ever-different PCs while instruction coverage stayed flat.
+        let track_result = !matches!(tx_result, TxResult::ErrorOutOfGas);
+        // In edge mode the recorded key is a medusa marker, which already encodes
+        // how control reached the location AND how the frame exited (REVERT/RETURN
+        // markers). The result dimension is therefore redundant; the depth dimension
+        // degenerates to "marker never seen", which is exactly medusa's novelty rule
+        // (`newCoverage := previousVal == 0`).
+        let edge_mode = self.coverage_mode == crate::coverage::CoverageMode::Edge;
+        let track_result = track_result && !edge_mode;
         let mut has_new_coverage = false;
 
         if !inspector.touched.is_empty() {
@@ -924,8 +940,11 @@ impl EvmState {
                         let is_new = match contract_cov {
                             Some(cc) => match cc.get(&pc) {
                                 Some(&(depths, results)) => {
+                                    // Edge mode pins depth to 0, so `depth_bit` is
+                                    // always 1 and this reads as "marker never seen".
                                     let new_depth = (depths & depth_bit) == 0;
-                                    let new_result = is_last_pc && (results & result_bit) == 0;
+                                    let new_result =
+                                        is_last_pc && track_result && (results & result_bit) == 0;
                                     new_depth || new_result
                                 }
                                 None => true, // New PC = new coverage
@@ -966,7 +985,8 @@ impl EvmState {
 
                         let entry = contract_cov.entry(pc).or_insert((0, 0));
                         let new_depth = (entry.0 & depth_bit) == 0;
-                        let new_result = is_last_pc && (entry.1 & result_bit) == 0;
+                        let new_result =
+                            is_last_pc && track_result && (entry.1 & result_bit) == 0;
 
                         if new_depth || new_result {
                             has_new_coverage = true;
@@ -974,8 +994,8 @@ impl EvmState {
 
                         // Always update depth bit for all PCs
                         entry.0 |= depth_bit;
-                        // Result bit ONLY for last PC
-                        if is_last_pc {
+                        // Result bit ONLY for last PC, and never for out-of-gas
+                        if is_last_pc && track_result {
                             entry.1 |= result_bit;
                         }
                         j += 1;

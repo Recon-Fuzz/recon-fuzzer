@@ -373,8 +373,8 @@ mod coverage_tests {
     #[test]
     fn test_coverage_mode_parsing() {
         assert_eq!(CoverageMode::from_str("full"), CoverageMode::Full);
-        assert_eq!(CoverageMode::from_str("branch"), CoverageMode::Branch);
-        assert_eq!(CoverageMode::from_str("fast"), CoverageMode::Branch);
+        assert_eq!(CoverageMode::from_str("branch"), CoverageMode::Edge);
+        assert_eq!(CoverageMode::from_str("fast"), CoverageMode::Edge);
     }
 
     #[test]

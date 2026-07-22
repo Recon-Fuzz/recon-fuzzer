@@ -31,6 +31,12 @@ pub struct WorkerState {
 
     /// Total gas consumed
     pub total_gas: u64,
+
+    /// Cached `Arc` snapshot of `gen_dict`, tagged with the dictionary version it
+    /// was taken at. Reused across sequences while the dictionary is unchanged, so
+    /// the common case is a refcount bump rather than a deep clone. Echidna gets
+    /// this for free from Haskell's persistent structures; here it is explicit.
+    pub dict_snapshot: Option<(u64, std::sync::Arc<GenDict>)>,
 }
 
 impl WorkerState {
@@ -42,6 +48,7 @@ impl WorkerState {
             ncallseqs: 0,
             ncalls: 0,
             total_gas: 0,
+            dict_snapshot: None,
         }
     }
 }
