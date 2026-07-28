@@ -619,9 +619,18 @@ pub fn write_traces(
             }
         }
 
-        // Execute with revm-inspectors TracingInspector
-        match vm.exec_tx_with_revm_tracing(tx) {
-            Ok((result, mut traces, storage_changes, _storage_reads, output_bytes, logs, _pcs)) => {
+        // Execute with revm-inspectors TracingInspector.
+        // Trace rendering is a POST-failure diagnostic: by this point the reproducer
+        // has already been found and saved. revm-inspectors can panic ("Disconnected
+        // trace") when our combined cheatcode+tracing inspector records a frame tree
+        // that diverges from REVM's real execution (e.g. an intercepted HEVM cheatcode
+        // call). Catch that so a rendering failure degrades to "trace unavailable"
+        // instead of taking down the whole fuzzer after a bug was already found.
+        let trace_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vm.exec_tx_with_revm_tracing(tx)
+        }));
+        match trace_result {
+            Ok(Ok((result, mut traces, storage_changes, _storage_reads, output_bytes, logs, _pcs))) => {
                 // Extract vm.label() calls from traces and add to decoder + vm state
                 let extracted_labels = evm::tracing::extract_labels_from_traces(&traces);
                 for (addr, label) in extracted_labels {
@@ -732,8 +741,19 @@ pub fn write_traces(
                 };
                 writeln!(out, "    {}", result_str)?;
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 writeln!(out, "    Error: {}", e)?;
+            }
+            Err(_panic) => {
+                // Trace renderer panicked (see the catch_unwind comment above). The vm
+                // may be in a torn state now, so stop rendering this reproducer's
+                // remaining traces rather than risk cascading failures — the reproducer
+                // itself is unaffected and already saved.
+                writeln!(
+                    out,
+                    "    (trace unavailable: renderer panicked — reproducer still valid)"
+                )?;
+                break;
             }
         }
         writeln!(out)?;

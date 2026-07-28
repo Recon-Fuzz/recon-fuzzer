@@ -1377,9 +1377,14 @@ impl Commandable for WebObservableState {
             tracing::debug!("replay_sequence: executing tx {}/{}", i + 1, txs.len());
             let tx_payload: recon_web::TxPayload = tx.into();
 
-            // Execute with tracing
-            match replay_vm.exec_tx_with_revm_tracing(tx) {
-                Ok((result, mut traces, storage_changes, _storage_reads, output_bytes, logs, _pcs)) => {
+            // Execute with tracing. Guarded by catch_unwind because revm-inspectors can
+            // panic ("Disconnected trace") on cheatcode-mutated frame trees; this is a
+            // diagnostic replay, so a render panic must not take down the server.
+            let trace_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                replay_vm.exec_tx_with_revm_tracing(tx)
+            }));
+            match trace_result {
+                Ok(Ok((result, mut traces, storage_changes, _storage_reads, output_bytes, logs, _pcs))) => {
                     // Extract vm.label() calls from traces
                     let extracted_labels = evm::tracing::extract_labels_from_traces(&traces);
                     for (addr, label) in extracted_labels {
@@ -1477,7 +1482,7 @@ impl Commandable for WebObservableState {
                         storage_changes: storage_changes_result,
                     });
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     results.push(TxTraceResult {
                         index: i,
                         tx: tx_payload,
@@ -1488,6 +1493,22 @@ impl Commandable for WebObservableState {
                         events: vec![],
                         storage_changes: vec![],
                     });
+                }
+                Err(_panic) => {
+                    // Trace renderer panicked (see the catch_unwind comment above). Record
+                    // a placeholder and stop replaying — replay_vm may be torn now, and the
+                    // server must survive a diagnostic-render panic.
+                    results.push(TxTraceResult {
+                        index: i,
+                        tx: tx_payload,
+                        success: false,
+                        result: "trace unavailable: renderer panicked".to_string(),
+                        gas_used: 0,
+                        call_trace: vec![],
+                        events: vec![],
+                        storage_changes: vec![],
+                    });
+                    break;
                 }
             }
         }
