@@ -549,6 +549,10 @@ pub struct CombinedInspector {
     /// Per-frame state for [`CoverageMode::Edge`], indexed by call depth.
     /// Grown on demand; never shrunk, so a deep sequence pays the allocation once.
     pub edge_frames: Vec<EdgeFrame>,
+    /// Coverage key of the running frame at each call depth, resolved once in
+    /// `initialize_interp` so `step` doesn't look it up per opcode. `None` for
+    /// a frame that records nothing.
+    frame_codes: Vec<Option<B256>>,
     /// Stack of codehashes for nested CREATE contexts
     /// When CREATE is called, we compute and push the init code's codehash
     /// This ensures we track the correct codehash during constructor execution
@@ -575,6 +579,7 @@ impl CombinedInspector {
             created_addresses: Vec::new(),
             coverage_mode: CoverageMode::Full,
             edge_frames: Vec::new(),
+            frame_codes: Vec::new(),
             create_codehash_stack: Vec::new(),
         }
     }
@@ -595,6 +600,7 @@ impl CombinedInspector {
             created_addresses: Vec::new(),
             coverage_mode: CoverageMode::Full,
             edge_frames: Vec::new(),
+            frame_codes: Vec::new(),
             create_codehash_stack: Vec::new(),
         }
     }
@@ -715,12 +721,18 @@ impl CombinedInspector {
         Some(codehash)
     }
 
+    /// The running frame's coverage key, as resolved in `initialize_interp`.
+    #[inline]
+    fn current_code(&self) -> Option<B256> {
+        self.frame_codes.get(self.call_depth as usize).copied().flatten()
+    }
+
     /// Records an edge marker for the running frame. Edge mode records the
     /// MARKER in the slot that holds a pc in Full mode. Depth is not part of
     /// medusa's model — an edge already encodes where control came from — so
     /// it is pinned to 0.
-    fn push_edge(&mut self, interp: &Interpreter<'_, '_, BaseEvmTypes>, marker: u64) {
-        if let Some(codehash) = self.frame_codehash(interp) {
+    fn push_edge(&mut self, marker: u64) {
+        if let Some(codehash) = self.current_code() {
             self.edge_frames[self.call_depth as usize].codehash = codehash;
             self.touched.push((codehash, marker as usize, 0));
         }
@@ -760,6 +772,12 @@ impl Inspector<BaseEvmTypes> for CombinedInspector {
     }
 
     fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+        let depth = self.call_depth as usize;
+        if self.frame_codes.len() <= depth {
+            self.frame_codes.resize(depth + 1, None);
+        }
+        self.frame_codes[depth] = self.frame_codehash(interp);
+
         // EDGE MODE: medusa's `OnOpcode` for a frame's first opcode:
         //   frame.lastPC = pc;  frame.justJumped = op == JUMP || op == JUMPI
         //   marker = ENTER_MARKER_XOR -> pc ; frame.initialized = true
@@ -774,7 +792,7 @@ impl Inspector<BaseEvmTypes> for CombinedInspector {
         frame.initialized = true;
         frame.last_pc = pc as u64;
         frame.just_jumped = opcode == OP_JUMP || opcode == OP_JUMPI;
-        self.push_edge(interp, edge::marker(edge::ENTER_MARKER_XOR, pc as u64));
+        self.push_edge(edge::marker(edge::ENTER_MARKER_XOR, pc as u64));
     }
 
     fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
@@ -798,7 +816,7 @@ impl Inspector<BaseEvmTypes> for CombinedInspector {
 
         // NOT stack_len (EVM operand stack 0-1024) which was causing 44% coverage gap
         let depth = self.call_depth;
-        if let Some(codehash) = self.frame_codehash(interp) {
+        if let Some(codehash) = self.current_code() {
             // PERF: Use push instead of insert - deduplication happens at end of tx
             self.touched.push((codehash, pc, depth));
         }
@@ -821,7 +839,7 @@ impl Inspector<BaseEvmTypes> for CombinedInspector {
                 let marker = edge::marker(frame.last_pc, pc);
                 frame.last_pc = pc;
                 frame.just_jumped = false;
-                self.push_edge(interp, marker);
+                self.push_edge(marker);
             }
         }
     }
