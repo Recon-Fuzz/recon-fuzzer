@@ -10,7 +10,7 @@ mod source;
 // Re-export all public items from inspector
 pub use inspector::{
     build_codehash_map, compute_metadata_hash, coverage_points, coverage_stats, num_codehashes,
-    lookup_codehash, CombinedInspector, CoverageInspector, CoverageMap, CoverageMode, DeploymentPcCounter,
+    lookup_codehash, CombinedInspector, CoverageMap, CoverageMode, DeploymentPcCounter,
     MetadataToCodehash, TracingWithCheatcodes, TOUCHED_INITIAL_CAPACITY,
 };
 

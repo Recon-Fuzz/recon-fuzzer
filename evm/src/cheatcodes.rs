@@ -3,7 +3,7 @@
 //! Implements common cheatcodes from foundry/HEVM for testing
 //! Cheatcode address: 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D
 
-use alloy_primitives::{Address, Bytes, B256, U256};
+use alloy_primitives::{Address, Bytes, U256};
 use alloy_sol_types::{sol, SolCall};
 use revm::{
     context_interface::ContextTr,
@@ -117,12 +117,6 @@ pub struct CheatcodeState {
     pub prank_depth: usize,
     /// Current call depth (incremented on call, decremented on return)
     pub call_depth: usize,
-    /// Addresses to deal (set balance)
-    pub deals: HashMap<Address, U256>,
-    /// Storage slots to set
-    pub stores: Vec<(Address, B256, B256)>,
-    /// Code to etch at addresses
-    pub etches: HashMap<Address, Bytes>,
     /// Warp timestamp
     pub warp_timestamp: Option<U256>,
     /// Roll block number
@@ -582,14 +576,6 @@ impl CheatcodeInspector {
         // load(address, bytes32) - handled in call() with context access
         if selector == loadCall::SELECTOR {
             return None;
-        }
-
-        // etch(address, bytes)
-        if selector == etchCall::SELECTOR {
-            if let Ok(decoded) = etchCall::abi_decode(input) {
-                self.state.etches.insert(decoded.target, decoded.code);
-                return Some(Bytes::new());
-            }
         }
 
         // label(address, string)

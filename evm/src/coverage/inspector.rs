@@ -6,7 +6,7 @@
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use revm::{
     context_interface::ContextTr,
-    interpreter::interpreter_types::{InputsTr, InterpreterTypes, Jumps, LegacyBytecode, StackTr},
+    interpreter::interpreter_types::{InputsTr, InterpreterTypes, Jumps, LegacyBytecode},
     interpreter::{
         CallInputs, CallOutcome, Gas, InstructionResult, Interpreter, InterpreterResult,
     },
@@ -286,38 +286,6 @@ pub fn resolve_codehash(
 /// Multiple contracts may share the same metadata hash, so we store all of them
 /// and use bytecode length as a tiebreaker at runtime
 pub type MetadataToCodehash = FxHashMap<B256, Vec<(usize, B256)>>;
-
-/// Inspector for collecting coverage information
-#[derive(Debug, Default, Clone)]
-pub struct CoverageInspector {
-    /// Set of executed (address, pc, stack_depth)
-    pub touched: FxHashSet<(Address, usize, u64)>,
-}
-
-impl CoverageInspector {
-    pub fn new() -> Self {
-        Self {
-            touched: FxHashSet::default(),
-        }
-    }
-}
-
-impl<CTX, INTR: InterpreterTypes> Inspector<CTX, INTR> for CoverageInspector {
-    fn step(&mut self, interp: &mut Interpreter<INTR>, _context: &mut CTX) {
-        // Use Jumps trait to access PC
-        let pc = interp.bytecode.pc();
-
-        // Use InputsTr to get the target address (contract being executed)
-        let contract_addr = interp.input.target_address();
-
-        // Use StackTr to get the stack length
-        let stack_len = interp.stack.len() as u64;
-
-        if !contract_addr.is_zero() {
-            self.touched.insert((contract_addr, pc, stack_len));
-        }
-    }
-}
 
 /// Minimal PC counter for deployment coverage tracking
 ///

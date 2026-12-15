@@ -1,12 +1,10 @@
 //! Tracing module
 //!
 //! Provides execution tracing capabilities:
-//! - TracingInspector for capturing detailed execution traces
 //! - TraceDecoder for Foundry-style trace formatting
 //! - Storage change tracking and formatting
 
 mod decoder;
-mod inspector;
 
 // Re-export all public items from decoder (Foundry-style trace formatting)
 pub use decoder::{
@@ -16,6 +14,3 @@ pub use decoder::{
     format_traces, format_traces_decoded, format_traces_decoded_with_state, CallTraceArena,
     DecodedCallData, TraceConfig, TraceDecoder, TraceWriter, TraceWriterConfig,
 };
-
-// Re-export all public items from inspector (execution trace capture)
-pub use inspector::{ExecutionTrace, TraceStep, TracingInspector};
