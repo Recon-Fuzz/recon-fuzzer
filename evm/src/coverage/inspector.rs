@@ -6,16 +6,22 @@
 use alloy_primitives::{keccak256, Address, B256, U256};
 use evm2::{
     interpreter::{InstrStop, Interpreter, Message, MessageResult},
-    BaseEvmTypes, Inspector, InspectorConfig,
+    BaseEvmTypes, Inspector, InspectorConfig, OpcodeSet,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::cheatcodes::{CheatcodeInspector, CheatcodeState};
+use crate::cheatcodes::{env_opcodes, CheatcodeInspector, CheatcodeState};
 
 /// JUMPI opcode (0x57) - conditional branch
 const OP_JUMPI: u8 = 0x57;
 /// JUMP opcode. With JUMPI, marks the frame so the NEXT opcode emits an edge.
 const OP_JUMP: u8 = 0x56;
+/// Opcodes that end a frame
+const OP_STOP: u8 = 0x00;
+const OP_RETURN: u8 = 0xf3;
+const OP_REVERT: u8 = 0xfd;
+const OP_INVALID: u8 = 0xfe;
+const OP_SELFDESTRUCT: u8 = 0xff;
 
 /// Known CBOR metadata prefixes in Solidity bytecode
 /// These mark the start of the metadata section which is identical
@@ -657,9 +663,118 @@ impl CombinedInspector {
     }
 }
 
+impl CombinedInspector {
+    /// The coverage key of the running frame's code. `None` for a frame with
+    /// no address, which records nothing.
+    fn frame_codehash(&mut self, interp: &Interpreter<'_, '_, BaseEvmTypes>) -> Option<B256> {
+        // If we're in a CREATE context, use the pre-computed codehash from the stack
+        // CRITICAL: During CREATE, the address and deployed bytecode aren't available yet,
+        // so we use the codehash computed in create() from the init_code
+        if let Some(&create_codehash) = self.create_codehash_stack.last() {
+            return Some(create_codehash);
+        }
+
+        let contract_addr = interp.message().destination;
+        if contract_addr.is_zero() {
+            return None; // Skip if no valid address
+        }
+
+        // FAST PATH: Use bytecode pointer + length as cache key
+        // This avoids expensive metadata hash computation on every step
+        // The bytecode slice pointer is stable within a single interpreter context
+        let bytecode = interp.original_bytecode_slice();
+        let ptr_key = (bytecode.as_ptr() as usize, bytecode.len());
+        if let Some(&cached) = self.bytecode_ptr_cache.get(&ptr_key) {
+            return Some(cached);
+        }
+
+        // Slow path: resolve codehash from bytecode
+        // Use unified resolve_codehash which handles EIP-1167 proxies and standard contracts
+        let codehash = {
+            let map = self.metadata_to_codehash.read();
+            resolve_codehash(&map, bytecode)
+        }
+        .unwrap_or_else(|| {
+            // Final fallback: use bytecode length as pseudo-codehash
+            // This groups contracts by size, preventing explosion from proxies
+            tracing::trace!(
+                "Unknown contract (final fallback): bytecode_len={}, addr={:?}",
+                bytecode.len(), contract_addr
+            );
+            let mut len_bytes = [0u8; 32];
+            len_bytes[24..32].copy_from_slice(&(bytecode.len() as u64).to_be_bytes());
+            B256::from(len_bytes)
+        });
+
+        // Cache by bytecode metadata hash for reuse
+        let metadata_hash = compute_metadata_hash(bytecode);
+        self.codehash_cache.insert(metadata_hash, codehash);
+
+        // Cache by pointer for fast lookup on subsequent steps
+        self.bytecode_ptr_cache.insert(ptr_key, codehash);
+        Some(codehash)
+    }
+
+    /// Records an edge marker for the running frame. Edge mode records the
+    /// MARKER in the slot that holds a pc in Full mode. Depth is not part of
+    /// medusa's model — an edge already encodes where control came from — so
+    /// it is pinned to 0.
+    fn push_edge(&mut self, interp: &Interpreter<'_, '_, BaseEvmTypes>, marker: u64) {
+        if let Some(codehash) = self.frame_codehash(interp) {
+            self.edge_frames[self.call_depth as usize].codehash = codehash;
+            self.touched.push((codehash, marker as usize, 0));
+        }
+    }
+
+    fn edge_frame(&mut self) -> &mut EdgeFrame {
+        let depth = self.call_depth as usize;
+        if self.edge_frames.len() <= depth {
+            self.edge_frames.resize(depth + 1, EdgeFrame::default());
+        }
+        &mut self.edge_frames[depth]
+    }
+}
+
+/// The opcodes Edge mode steps: the jumps, whose landing is the edge, and the
+/// opcodes that end a frame, whose pc goes into the exit marker.
+fn edge_opcodes() -> OpcodeSet {
+    let mut set = OpcodeSet::EMPTY;
+    for op in [OP_JUMP, OP_JUMPI, OP_STOP, OP_RETURN, OP_REVERT, OP_INVALID, OP_SELFDESTRUCT] {
+        set.insert(op);
+    }
+    set
+}
+
 impl Inspector<BaseEvmTypes> for CombinedInspector {
     fn inspector_config(&self) -> InspectorConfig {
-        InspectorConfig::new()
+        match self.coverage_mode {
+            CoverageMode::Full => InspectorConfig::new(),
+            CoverageMode::Edge => {
+                let mut steps = edge_opcodes();
+                if self.cheatcode.state.has_opcode_cheatcodes {
+                    steps = steps.union(env_opcodes());
+                }
+                InspectorConfig::new().with_steps(steps)
+            }
+        }
+    }
+
+    fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+        // EDGE MODE: medusa's `OnOpcode` for a frame's first opcode:
+        //   frame.lastPC = pc;  frame.justJumped = op == JUMP || op == JUMPI
+        //   marker = ENTER_MARKER_XOR -> pc ; frame.initialized = true
+        // Edge mode doesn't step every opcode, so the entry is recorded here.
+        // A frame without code runs no opcode and records nothing.
+        if self.coverage_mode != CoverageMode::Edge || interp.original_bytecode_slice().is_empty() {
+            return;
+        }
+        let pc = interp.pc();
+        let opcode = interp.opcode();
+        let frame = self.edge_frame();
+        frame.initialized = true;
+        frame.last_pc = pc as u64;
+        frame.just_jumped = opcode == OP_JUMP || opcode == OP_JUMPI;
+        self.push_edge(interp, edge::marker(edge::ENTER_MARKER_XOR, pc as u64));
     }
 
     fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
@@ -668,119 +783,23 @@ impl Inspector<BaseEvmTypes> for CombinedInspector {
             self.cheatcode.step(interp);
         }
 
-        // Get the opcode being executed FIRST for early exit in branch mode
         let pc = interp.pc();
-        let bytecode = interp.original_bytecode_slice();
-        let opcode = interp.opcode();
 
-        // EDGE MODE: medusa's `OnOpcode`, byte for byte.
-        //
-        //   initialized := frame.initialized;  justJumped := frame.justJumped
-        //   lastPC := frame.lastPC
-        //   frame.lastPC = pc;  frame.justJumped = op == JUMP || op == JUMPI
-        //   if !initialized      -> marker = ENTER_MARKER_XOR -> pc ; frame.initialized = true
-        //   else if justJumped   -> marker = lastPC -> pc
-        //   else                 -> return
-        //
-        // The `else -> return` is the whole speedup: almost every opcode leaves
-        // after two field writes, with no codehash lookup and no `touched` push.
-        let mut edge_marker = 0u64;
+        // EDGE MODE: medusa's `OnOpcode`. Only the stepped opcodes reach here;
+        // the edge out of a jump is recorded in `step_end`, where the landing
+        // pc is known, so a step only moves the frame's last pc.
         if self.coverage_mode == CoverageMode::Edge {
-            let depth = self.call_depth as usize;
-            if self.edge_frames.len() <= depth {
-                self.edge_frames.resize(depth + 1, EdgeFrame::default());
-            }
-            let frame = &mut self.edge_frames[depth];
-
-            let was_initialized = frame.initialized;
-            let just_jumped = frame.just_jumped;
-            let last_pc = frame.last_pc;
-
+            let opcode = interp.opcode();
+            let frame = self.edge_frame();
             frame.last_pc = pc as u64;
             frame.just_jumped = opcode == OP_JUMP || opcode == OP_JUMPI;
-
-            if !was_initialized {
-                frame.initialized = true;
-                edge_marker = edge::marker(edge::ENTER_MARKER_XOR, pc as u64);
-            } else if just_jumped {
-                edge_marker = edge::marker(last_pc, pc as u64);
-            } else {
-                return;
-            }
+            return;
         }
 
         // NOT stack_len (EVM operand stack 0-1024) which was causing 44% coverage gap
         let depth = self.call_depth;
-
-        // If we're in a CREATE context, use the pre-computed codehash from the stack
-        // CRITICAL: During CREATE, the address and deployed bytecode aren't available yet,
-        // so we use the codehash computed in create() from the init_code
-        let codehash = if let Some(&create_codehash) = self.create_codehash_stack.last() {
-            // We're inside a CREATE - use the codehash computed in create()
-            // Log first step at each depth to verify we're tracking correctly
-            if pc == 0 {
-                tracing::debug!(
-                    "CombinedInspector::step first PC (CREATE context): depth={}, codehash={:?}, bytecode_len={}",
-                    depth, create_codehash, bytecode.len()
-                );
-            }
-            create_codehash
-        } else {
-            // Not in a CREATE context - compute codehash from interpreter's bytecode
-            let contract_addr = interp.message().destination;
-
-            if contract_addr.is_zero() {
-                return; // Skip if no valid address
-            }
-
-            // FAST PATH: Use bytecode pointer + length as cache key
-            // This avoids expensive metadata hash computation on every step
-            // The bytecode slice pointer is stable within a single interpreter context
-            let bytecode_ptr = bytecode.as_ptr() as usize;
-            let bytecode_len = bytecode.len();
-            let ptr_key = (bytecode_ptr, bytecode_len);
-
-            if let Some(&cached) = self.bytecode_ptr_cache.get(&ptr_key) {
-                // Fast path: bytecode pointer already seen in this tx
-                cached
-            } else {
-                // Slow path: resolve codehash from bytecode
-                // Use unified resolve_codehash which handles EIP-1167 proxies and standard contracts
-                let codehash = {
-                    let map = self.metadata_to_codehash.read();
-                    resolve_codehash(&map, bytecode)
-                }
-                .unwrap_or_else(|| {
-                    // Final fallback: use bytecode length as pseudo-codehash
-                    // This groups contracts by size, preventing explosion from proxies
-                    tracing::trace!(
-                        "Unknown contract (final fallback): bytecode_len={}, addr={:?}",
-                        bytecode_len, contract_addr
-                    );
-                    // Use bytecode length as the hash - contracts of same size are grouped
-                    let mut len_bytes = [0u8; 32];
-                    len_bytes[24..32].copy_from_slice(&(bytecode.len() as u64).to_be_bytes());
-                    B256::from(len_bytes)
-                });
-
-                // Cache by bytecode metadata hash for reuse
-                let metadata_hash = compute_metadata_hash(bytecode);
-                self.codehash_cache.insert(metadata_hash, codehash);
-
-                // Cache by pointer for fast lookup on subsequent steps
-                self.bytecode_ptr_cache.insert(ptr_key, codehash);
-                codehash
-            }
-        };
-
-        // PERF: Use push instead of insert - deduplication happens at end of tx
-        if self.coverage_mode == CoverageMode::Edge {
-            // Edge mode records the MARKER in the slot that holds a pc in Full
-            // mode. Depth is not part of medusa's model — an edge already encodes
-            // where control came from — so it is pinned to 0.
-            self.edge_frames[self.call_depth as usize].codehash = codehash;
-            self.touched.push((codehash, edge_marker as usize, 0));
-        } else {
+        if let Some(codehash) = self.frame_codehash(interp) {
+            // PERF: Use push instead of insert - deduplication happens at end of tx
             self.touched.push((codehash, pc, depth));
         }
     }
@@ -789,6 +808,21 @@ impl Inspector<BaseEvmTypes> for CombinedInspector {
         // Delegate to cheatcode inspector for warp/roll handling
         if self.cheatcode.state.has_opcode_cheatcodes {
             self.cheatcode.step_end(interp);
+        }
+
+        // EDGE MODE: a jump that ran moved the pc to where it landed (taken or
+        // fall-through): record `lastPC -> pc`, which medusa records when the
+        // landing opcode steps. A jump that failed left the pc on itself and
+        // ends the frame, keeping it as the frame's last pc.
+        if self.coverage_mode == CoverageMode::Edge {
+            let pc = interp.pc() as u64;
+            let frame = self.edge_frame();
+            if frame.just_jumped && pc != frame.last_pc {
+                let marker = edge::marker(frame.last_pc, pc);
+                frame.last_pc = pc;
+                frame.just_jumped = false;
+                self.push_edge(interp, marker);
+            }
         }
     }
 
