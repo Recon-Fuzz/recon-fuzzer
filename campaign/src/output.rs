@@ -945,7 +945,7 @@ fn format_dyn_sol_value(value: &alloy_dyn_abi::DynSolValue) -> String {
 }
 
 /// Format a log/event for display with decoded event name and values
-pub fn format_log_event(log: &revm::primitives::Log, contracts: &[CompiledContract]) -> String {
+pub fn format_log_event(log: &alloy_primitives::Log, contracts: &[CompiledContract]) -> String {
     use alloy_primitives::keccak256;
 
     // Get topic0 (event signature hash)
@@ -1022,7 +1022,7 @@ fn decode_log_string_event(data: &[u8]) -> Option<String> {
 }
 
 /// Decode an event log using its ABI definition
-fn decode_event(log: &revm::primitives::Log, event: &alloy_json_abi::Event) -> String {
+fn decode_event(log: &alloy_primitives::Log, event: &alloy_json_abi::Event) -> String {
     let mut values = Vec::new();
 
     // Decode indexed parameters from topics (skip topic0 which is the signature)
