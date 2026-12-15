@@ -3,8 +3,7 @@
 use alloy_primitives::{Address, B256, U256};
 use alloy_provider::{Provider, ProviderBuilder};
 use alloy_rpc_types::BlockId;
-use revm::database::{Database, DatabaseCommit, DatabaseRef};
-use revm::state::{Account, AccountInfo, Bytecode};
+use evm2::{bytecode::Bytecode, AccountInfo};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -179,13 +178,7 @@ impl ForkDb {
                     (bc.hash_slow(), Some(bc))
                 };
                 let nonce = u64::try_from(cached.nonce).unwrap_or(u64::MAX);
-                let info = AccountInfo {
-                    balance: cached.balance,
-                    nonce,
-                    code_hash,
-                    code,
-                    account_id: Default::default(),
-                };
+                let info = AccountInfo::new(cached.balance, nonce, code_hash, code);
                 accounts.insert(*addr, info);
             }
         }
@@ -257,7 +250,7 @@ impl ForkDb {
     /// This is the "lenient" approach - missing or unavailable accounts are treated as
     /// non-existent (empty), which matches Foundry's behavior and prevents transactions
     /// from failing due to RPC issues.
-    fn fetch_account(&self, address: Address) -> Result<AccountInfo, ForkError> {
+    pub(crate) fn fetch_account(&self, address: Address) -> Result<AccountInfo, ForkError> {
         // Check cache first
         if let Some(info) = self.accounts.read().unwrap().get(&address) {
             return Ok(info.clone());
@@ -307,13 +300,7 @@ impl ForkDb {
                         (hash, Some(Bytecode::new_raw(code)))
                     };
 
-                    let info = AccountInfo {
-                        balance,
-                        nonce,
-                        code_hash,
-                        code,
-                        account_id: Default::default(),
-                    };
+                    let info = AccountInfo::new(balance, nonce, code_hash, code);
 
                     // Cache the result
                     self.accounts.write().unwrap().insert(address, info.clone());
@@ -431,7 +418,7 @@ impl ForkDb {
     }
 
     /// Fetch storage slot from RPC (with caching and retry on 429)
-    fn fetch_storage(&self, address: Address, slot: U256) -> Result<U256, ForkError> {
+    pub(crate) fn fetch_storage(&self, address: Address, slot: U256) -> Result<U256, ForkError> {
         // Check cache first
         if let Some(val) = self.storage.read().unwrap().get(&(address, slot)) {
             return Ok(*val);
@@ -580,25 +567,9 @@ impl ForkDb {
     }
 }
 
-impl DatabaseRef for ForkDb {
-    type Error = ForkError;
-
-    fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        // fetch_account handles caching internally
-        self.fetch_account(address).map(Some)
-    }
-
-    fn code_by_hash_ref(&self, _code_hash: B256) -> Result<Bytecode, Self::Error> {
-        // Code is fetched with account, so this should already be cached
-        // Return empty if not found
-        Ok(Bytecode::new())
-    }
-
-    fn storage_ref(&self, address: Address, slot: U256) -> Result<U256, Self::Error> {
-        self.fetch_storage(address, slot)
-    }
-
-    fn block_hash_ref(&self, number: u64) -> Result<B256, Self::Error> {
+impl ForkDb {
+    /// Block hash from RPC, or a deterministic hash when the RPC has none.
+    pub(crate) fn block_hash(&self, number: u64) -> Result<B256, ForkError> {
         // Retry loop for rate limiting
         for attempt in 0..3 {
             self.rate_limiter.wait_if_needed();
@@ -646,57 +617,6 @@ impl DatabaseRef for ForkDb {
             number
         );
         Ok(alloy_primitives::keccak256(number.to_be_bytes()))
-    }
-}
-
-impl Database for ForkDb {
-    type Error = ForkError;
-
-    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        self.basic_ref(address)
-    }
-
-    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
-        self.code_by_hash_ref(code_hash)
-    }
-
-    fn storage(&mut self, address: Address, slot: U256) -> Result<U256, Self::Error> {
-        self.storage_ref(address, slot)
-    }
-
-    fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
-        self.block_hash_ref(number)
-    }
-}
-
-impl DatabaseCommit for ForkDb {
-    fn commit(&mut self, changes: revm::primitives::AddressMap<Account>) {
-        let mut accounts = self.accounts.write().unwrap();
-        let mut storage = self.storage.write().unwrap();
-
-        for (address, account) in changes {
-            // Update account info
-            if !account.is_selfdestructed() {
-                accounts.insert(address, account.info.clone());
-            } else {
-                accounts.remove(&address);
-            }
-
-            // Update storage
-            if account.is_selfdestructed() {
-                // If destroyed, strictly we should remove all storage slots for this address.
-                // But efficient removal from HashMap<(addr, slot), val> is hard.
-                // For now, we rely on REVM semantics: if destroyed, subsequent loads return 0.
-                // But since we cache separate slots, we might return stale data if we don't clear!
-                // Correctness requires clearing.
-                storage.retain(|(k_addr, _), _| *k_addr != address);
-            }
-
-            for (slot, value) in account.storage {
-                let val = value.present_value; // field access
-                storage.insert((address, slot), val);
-            }
-        }
     }
 }
 

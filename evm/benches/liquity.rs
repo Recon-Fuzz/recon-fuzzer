@@ -90,6 +90,8 @@ fn deployed_vm(fx: &Fixture, mode: CoverageMode) -> EvmState {
     let init_cov = Arc::new(RwLock::new(CoverageMap::default()));
     vm.deploy_contract_at(DEPLOYER, CONTRACT_ADDR, fx.initcode.clone(), BALANCE, &init_cov, &fx.codehash_map)
         .expect("deploying CryticTester");
+    // As the CLI does once setup is done.
+    vm.db.freeze();
     vm
 }
 

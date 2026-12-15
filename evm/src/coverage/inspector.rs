@@ -1,20 +1,16 @@
 //! Coverage inspectors
 //!
-//! Runtime coverage tracking using REVM inspectors.
+//! Runtime coverage tracking using evm2 inspectors.
 //! Provides CombinedInspector for main fuzzing loop and TracingWithCheatcodes for detailed tracing.
 
-use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
-use revm::{
-    context_interface::ContextTr,
-    interpreter::interpreter_types::{InputsTr, InterpreterTypes, Jumps, LegacyBytecode},
-    interpreter::{
-        CallInputs, CallOutcome, Gas, InstructionResult, Interpreter, InterpreterResult,
-    },
-    Inspector,
+use alloy_primitives::{keccak256, Address, B256, U256};
+use evm2::{
+    interpreter::{InstrStop, Interpreter, Message, MessageResult},
+    BaseEvmTypes, Inspector, InspectorConfig,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::cheatcodes::{CheatcodeInspector, CheatcodeState, HEVM_ADDRESS};
+use crate::cheatcodes::{CheatcodeInspector, CheatcodeState};
 
 /// JUMPI opcode (0x57) - conditional branch
 const OP_JUMPI: u8 = 0x57;
@@ -319,9 +315,9 @@ impl DeploymentPcCounter {
     }
 }
 
-impl<CTX, INTR: InterpreterTypes> Inspector<CTX, INTR> for DeploymentPcCounter {
-    fn step(&mut self, interp: &mut Interpreter<INTR>, _context: &mut CTX) {
-        let pc = interp.bytecode.pc();
+impl Inspector<BaseEvmTypes> for DeploymentPcCounter {
+    fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+        let pc = interp.pc();
         let depth = self.call_depth;
 
         // If we're in a CREATE context, use the pre-computed codehash from the stack
@@ -332,11 +328,11 @@ impl<CTX, INTR: InterpreterTypes> Inspector<CTX, INTR> for DeploymentPcCounter {
             create_codehash
         } else {
             // Not in a CREATE context - compute codehash from interpreter's bytecode
-            let contract_addr = interp.input.target_address();
+            let contract_addr = interp.message().destination;
 
             // Log first step at each depth to verify we're tracking correctly
             if pc == 0 {
-                let bytecode = interp.bytecode.bytecode_slice();
+                let bytecode = interp.original_bytecode_slice();
                 tracing::debug!(
                     "DeploymentPcCounter::step first PC (non-CREATE): depth={}, addr={:?}, bytecode_len={}",
                     depth, contract_addr, bytecode.len()
@@ -347,7 +343,7 @@ impl<CTX, INTR: InterpreterTypes> Inspector<CTX, INTR> for DeploymentPcCounter {
                 return; // Skip if no valid address
             }
 
-            let bytecode = interp.bytecode.bytecode_slice();
+            let bytecode = interp.original_bytecode_slice();
             let bytecode_ptr = bytecode.as_ptr() as usize;
             let bytecode_len = bytecode.len();
             let ptr_key = (bytecode_ptr, bytecode_len);
@@ -378,32 +374,28 @@ impl<CTX, INTR: InterpreterTypes> Inspector<CTX, INTR> for DeploymentPcCounter {
         self.touched.push((codehash, pc, depth));
     }
 
-    fn call(&mut self, _context: &mut CTX, _inputs: &mut CallInputs) -> Option<CallOutcome> {
+    fn call(&mut self, _interp: &mut Interpreter<'_, '_, BaseEvmTypes>, _message: &mut Message) -> Option<MessageResult> {
         self.call_depth += 1;
         None // Let CheatcodeInspector handle cheatcodes
     }
 
-    fn call_end(&mut self, _context: &mut CTX, _inputs: &CallInputs, _outcome: &mut CallOutcome) {
+    fn call_end(&mut self, _interp: &mut Interpreter<'_, '_, BaseEvmTypes>, _message: &Message, _result: &mut MessageResult) {
         if self.call_depth > 0 {
             self.call_depth -= 1;
         }
     }
 
-    fn create(
-        &mut self,
-        _context: &mut CTX,
-        inputs: &mut revm::interpreter::CreateInputs,
-    ) -> Option<revm::interpreter::CreateOutcome> {
+    fn create(&mut self, _interp: &mut Interpreter<'_, '_, BaseEvmTypes>, message: &mut Message) -> Option<MessageResult> {
         self.call_depth += 1;
 
         // Compute the codehash for this CREATE's init code
         // This is pushed onto a stack so we know which codehash to use during constructor execution
-        let init_code = inputs.init_code();
+        let init_code = message.code.original_byte_slice();
         let init_code_len = init_code.len();
         let codehash = {
             let map = self.metadata_to_codehash.read();
             // Use unified resolve_codehash which handles EIP-1167 proxies and standard contracts
-            resolve_codehash(&map, &init_code)
+            resolve_codehash(&map, init_code)
         }
         .unwrap_or_else(|| {
             // Final fallback: use init code LENGTH as pseudo-codehash
@@ -428,17 +420,12 @@ impl<CTX, INTR: InterpreterTypes> Inspector<CTX, INTR> for DeploymentPcCounter {
         None
     }
 
-    fn create_end(
-        &mut self,
-        _context: &mut CTX,
-        _inputs: &revm::interpreter::CreateInputs,
-        outcome: &mut revm::interpreter::CreateOutcome,
-    ) {
+    fn create_end(&mut self, _interp: &mut Interpreter<'_, '_, BaseEvmTypes>, _message: &Message, result: &mut MessageResult) {
         tracing::debug!(
             "DeploymentPcCounter::create_end: depth={}, result={:?}, address={:?}",
             self.call_depth,
-            outcome.result.result,
-            outcome.address
+            result.stop,
+            result.created_address
         );
 
         // Pop the codehash for this CREATE context
@@ -670,17 +657,21 @@ impl CombinedInspector {
     }
 }
 
-impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedInspector {
-    fn step(&mut self, interp: &mut Interpreter<INTR>, context: &mut CTX) {
+impl Inspector<BaseEvmTypes> for CombinedInspector {
+    fn inspector_config(&self) -> InspectorConfig {
+        InspectorConfig::new()
+    }
+
+    fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
         // Delegate to cheatcode inspector for opcode tracking (warp/roll)
         if self.cheatcode.state.has_opcode_cheatcodes {
-            self.cheatcode.step(interp, context);
+            self.cheatcode.step(interp);
         }
 
         // Get the opcode being executed FIRST for early exit in branch mode
-        let pc = interp.bytecode.pc();
-        let bytecode = interp.bytecode.bytecode_slice();
-        let opcode = if pc < bytecode.len() { bytecode[pc] } else { 0 };
+        let pc = interp.pc();
+        let bytecode = interp.original_bytecode_slice();
+        let opcode = interp.opcode();
 
         // EDGE MODE: medusa's `OnOpcode`, byte for byte.
         //
@@ -736,7 +727,7 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedIn
             create_codehash
         } else {
             // Not in a CREATE context - compute codehash from interpreter's bytecode
-            let contract_addr = interp.input.target_address();
+            let contract_addr = interp.message().destination;
 
             if contract_addr.is_zero() {
                 return; // Skip if no valid address
@@ -794,179 +785,37 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedIn
         }
     }
 
-    fn step_end(&mut self, interp: &mut Interpreter<INTR>, context: &mut CTX) {
+    fn step_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
         // Delegate to cheatcode inspector for warp/roll handling
         if self.cheatcode.state.has_opcode_cheatcodes {
-            self.cheatcode.step_end(interp, context);
+            self.cheatcode.step_end(interp);
         }
     }
 
-    fn call(&mut self, context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
+    fn call(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>, message: &mut Message) -> Option<MessageResult> {
         // Increment call depth for coverage tracking (length vm.frames)
         self.call_depth += 1;
 
-        let target = inputs.target_address;
-
         tracing::debug!(
             "Inspector call() to {:?}, caller: {:?}, depth: {}",
-            target,
-            inputs.caller,
+            message.destination,
+            message.caller,
             self.call_depth
         );
 
-        // Check if this is a call to the cheatcode address
-        if target == HEVM_ADDRESS {
-            // Extract bytes from CallInput using the context (handles SharedBuffer properly)
-            let input_data: Bytes = inputs.input.bytes(context);
-
-            tracing::debug!(
-                "HEVM call detected, input len: {}, selector: 0x{}",
-                input_data.len(),
-                if input_data.len() >= 4 {
-                    hex::encode(&input_data[..4])
-                } else {
-                    "short".to_string()
-                }
-            );
-
-            // Handle startPrank/stopPrank directly here since they need caller context
-            if input_data.len() >= 4 {
-                use crate::cheatcodes::{startPrankCall, stopPrankCall};
-                use alloy_sol_types::SolCall;
-
-                let selector = &input_data[..4];
-
-                // Handle startPrank(address)
-                if selector == startPrankCall::SELECTOR {
-                    if let Ok(decoded) = startPrankCall::abi_decode(&input_data) {
-                        // Check if already pranking - Foundry reverts in this case
-                        if self.cheatcode.state.start_prank_caller.is_some() {
-                            // Decrement call_depth since we incremented it at the start
-                            if self.call_depth > 0 {
-                                self.call_depth -= 1;
-                            }
-                            return Some(CallOutcome {
-                                result: InterpreterResult {
-                                    result: InstructionResult::Revert,
-                                    output: Bytes::from_static(b"already pranking"),
-                                    gas: Gas::new(inputs.gas_limit),
-                                },
-                                memory_offset: inputs.return_memory_offset.clone(),
-                                precompile_call_logs: vec![],
-                                was_precompile_called: false,
-                                charged_new_account_state_gas: false,
-                            });
-                        }
-
-                        self.cheatcode.state.start_prank_caller = Some(decoded.msgSender);
-                        self.cheatcode.state.prank_origin = Some(inputs.caller);
-
-                        // Decrement call_depth since we're returning early
-                        if self.call_depth > 0 {
-                            self.call_depth -= 1;
-                        }
-                        return Some(CallOutcome {
-                            result: InterpreterResult {
-                                result: InstructionResult::Return,
-                                output: Bytes::new(),
-                                gas: Gas::new(inputs.gas_limit),
-                            },
-                            memory_offset: inputs.return_memory_offset.clone(),
-                            precompile_call_logs: vec![],
-                            was_precompile_called: false,
-                            charged_new_account_state_gas: false,
-                        });
-                    }
-                }
-
-                // Handle stopPrank()
-                if selector == stopPrankCall::SELECTOR {
-                    self.cheatcode.state.start_prank_caller = None;
-                    self.cheatcode.state.prank_origin = None;
-
-                    // Decrement call_depth since we're returning early
-                    if self.call_depth > 0 {
-                        self.call_depth -= 1;
-                    }
-                    return Some(CallOutcome {
-                        result: InterpreterResult {
-                            result: InstructionResult::Return,
-                            output: Bytes::new(),
-                            gas: Gas::new(inputs.gas_limit),
-                        },
-                        memory_offset: inputs.return_memory_offset.clone(),
-                        precompile_call_logs: vec![],
-                        was_precompile_called: false,
-                        charged_new_account_state_gas: false,
-                    });
-                }
-            }
-
-            // Delegate to CheatcodeInspector::call() for cheatcodes that need
-            // DB/context access (vm.load, vm.loadVar, etc.).
-            // It returns Some(CallOutcome) if it handled the call.
-            if let Some(outcome) = Inspector::<CTX, INTR>::call(&mut self.cheatcode, context, inputs) {
-                if self.call_depth > 0 {
-                    self.call_depth -= 1;
-                }
-                return Some(outcome);
-            }
-
-            // Handle remaining cheatcodes that don't need DB access
-            let result = self
-                .cheatcode
-                .handle_cheatcode(&input_data)
-                .unwrap_or_else(|| {
-                    if input_data.len() >= 4 {
-                        tracing::debug!(
-                            "Unknown cheatcode selector: 0x{}",
-                            hex::encode(&input_data[..4])
-                        );
-                    }
-                    Bytes::new()
-                });
-
-            tracing::debug!(
-                "After HEVM call, prank_caller: {:?}",
-                self.cheatcode.state.prank_caller
-            );
-
-            // Decrement call_depth since we're returning early for cheatcodes
-            if self.call_depth > 0 {
-                self.call_depth -= 1;
-            }
-
-            // Return success with the result - NEVER revert on HEVM calls
-            return Some(CallOutcome {
-                result: InterpreterResult {
-                    result: InstructionResult::Return,
-                    output: result,
-                    gas: Gas::new(inputs.gas_limit),
-                },
-                memory_offset: inputs.return_memory_offset.clone(),
-                precompile_call_logs: vec![],
-                was_precompile_called: false,
-                charged_new_account_state_gas: false,
-            });
+        // CheatcodeInspector answers HEVM calls (it never lets one through) and
+        // applies pranks to the rest. When it short-circuits the call, balance
+        // the call_depth incremented at the top of this hook.
+        let result = self.cheatcode.call(interp, message);
+        if result.is_some() && self.call_depth > 0 {
+            self.call_depth -= 1;
         }
-
-        // Unified prank application (now correct on value-bearing calls too),
-        // shared with the standalone cheatcode inspector. If it short-circuits the
-        // call (failed value transfer), no call_end fires for this frame — so
-        // balance the call_depth incremented at the top of this hook.
-        if let Some(outcome) = self.cheatcode.apply_prank_to_call(context, inputs) {
-            if self.call_depth > 0 {
-                self.call_depth -= 1;
-            }
-            return Some(outcome);
-        }
-
-        None
+        result
     }
 
-    fn call_end(&mut self, context: &mut CTX, inputs: &CallInputs, outcome: &mut CallOutcome) {
+    fn call_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>, message: &Message, result: &mut MessageResult) {
         // Resolve a pending pranked value transfer (no-op unless one is pending).
-        self.cheatcode.finish_prank_value_transfer(context, inputs, outcome);
+        self.cheatcode.finish_prank_value_transfer(interp, message, result);
 
         // Edge mode: medusa's `OnExit` records how the frame left —
         // `lastPC -> REVERT_MARKER_XOR` or `lastPC -> RETURN_MARKER_XOR`. Skipped
@@ -980,15 +829,15 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedIn
                 // that has never been seen — an unbounded novelty source, the same
                 // one already excluded from the result dimension.
                 let out_of_gas = matches!(
-                    outcome.result.result,
-                    InstructionResult::OutOfGas
-                        | InstructionResult::MemoryOOG
-                        | InstructionResult::MemoryLimitOOG
-                        | InstructionResult::PrecompileOOG
-                        | InstructionResult::InvalidOperandOOG
+                    result.stop,
+                    InstrStop::OutOfGas
+                        | InstrStop::MemoryOOG
+                        | InstrStop::MemoryLimitOOG
+                        | InstrStop::PrecompileOOG
+                        | InstrStop::InvalidOperandOOG
                 );
                 if frame.initialized && !out_of_gas {
-                    let xor = if outcome.result.result.is_revert() {
+                    let xor = if result.stop.is_revert() {
                         edge::REVERT_MARKER_XOR
                     } else {
                         edge::RETURN_MARKER_XOR
@@ -1004,11 +853,10 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedIn
         // Cheap any-depth assertion-failure detection. Both flags are sticky
         // for the tx — once set they stay set. Cost: at most a 4-byte selector
         // + 1-byte panic-code compare per CALL frame.
-        use revm::interpreter::InstructionResult;
-        match outcome.result.result {
+        match result.stop {
             // assert(false) on solc 0.8+ → Revert with Panic(uint256) selector + code 1.
-            InstructionResult::Revert if !self.nested_panic_1 => {
-                let out = &outcome.result.output;
+            InstrStop::Revert if !self.nested_panic_1 => {
+                let out = &result.output;
                 if out.len() >= 4 + 32
                     && out[..4] == PANIC_SELECTOR
                     && out[4 + 31] == 1
@@ -1017,7 +865,7 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedIn
                 }
             }
             // Pre-0.8 `assert(false)` compiles to INVALID (0xFE).
-            InstructionResult::InvalidFEOpcode | InstructionResult::OpcodeNotFound => {
+            InstrStop::InvalidFEOpcode | InstrStop::OpcodeNotFound => {
                 self.nested_invalid_fe = true;
             }
             _ => {}
@@ -1029,11 +877,7 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedIn
         }
     }
 
-    fn create(
-        &mut self,
-        context: &mut CTX,
-        inputs: &mut revm::interpreter::CreateInputs,
-    ) -> Option<revm::interpreter::CreateOutcome> {
+    fn create(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>, message: &mut Message) -> Option<MessageResult> {
         // Increment depth for consistency, though CREATE implies a new context
         self.call_depth += 1;
 
@@ -1041,7 +885,7 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedIn
         // This is pushed onto a stack so we know which codehash to use during constructor execution
         // CRITICAL: During CREATE, the address and deployed bytecode aren't known yet,
         // so we must pre-compute the codehash from the init_code passed to CREATE
-        let init_code = &inputs.init_code();
+        let init_code = message.code.original_byte_slice();
         let init_code_len = init_code.len();
         let codehash = {
             let map = self.metadata_to_codehash.read();
@@ -1070,20 +914,15 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedIn
         self.create_codehash_stack.push(codehash);
 
         // Delegate to cheatcode inspector for prank handling on CREATE
-        <CheatcodeInspector as Inspector<CTX, INTR>>::create(&mut self.cheatcode, context, inputs)
+        self.cheatcode.create(interp, message)
     }
 
-    fn create_end(
-        &mut self,
-        _context: &mut CTX,
-        _inputs: &revm::interpreter::CreateInputs,
-        outcome: &mut revm::interpreter::CreateOutcome,
-    ) {
+    fn create_end(&mut self, _interp: &mut Interpreter<'_, '_, BaseEvmTypes>, _message: &Message, result: &mut MessageResult) {
         tracing::debug!(
             "CombinedInspector::create_end: depth={}, result={:?}, address={:?}",
             self.call_depth,
-            outcome.result.result,
-            outcome.address
+            result.stop,
+            result.created_address
         );
 
         // Pop the codehash for this CREATE context
@@ -1094,8 +933,8 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedIn
         }
 
         // Capture successfully created addresses
-        if let InstructionResult::Return = outcome.result.result {
-            if let Some(addr) = outcome.address {
+        if let InstrStop::Return = result.stop {
+            if let Some(addr) = result.created_address {
                 tracing::debug!("CombinedInspector captured created address: {:?}", addr);
                 self.created_addresses.push(addr);
             }
@@ -1141,7 +980,7 @@ pub fn num_codehashes(coverage: &CoverageMap) -> usize {
 /// Unlike the tuple impl which uses or_else for call(), this ALWAYS calls both inspectors.
 pub struct TracingWithCheatcodes {
     pub cheatcode: CheatcodeInspector,
-    pub tracing: revm_inspectors::tracing::TracingInspector,
+    pub tracing: evm2_inspectors::tracing::TracingInspector,
     /// Storage reads captured during execution: (address, slot) -> value
     pub storage_reads: FxHashMap<(Address, U256), U256>,
     /// Pending SLOAD: slot being loaded (set in step, value captured in step_end)
@@ -1153,10 +992,10 @@ pub struct TracingWithCheatcodes {
 }
 
 impl TracingWithCheatcodes {
-    pub fn new(config: revm_inspectors::tracing::TracingInspectorConfig) -> Self {
+    pub fn new(config: evm2_inspectors::tracing::TracingInspectorConfig) -> Self {
         Self {
             cheatcode: CheatcodeInspector::new(),
-            tracing: revm_inspectors::tracing::TracingInspector::new(config),
+            tracing: evm2_inspectors::tracing::TracingInspector::new(config),
             storage_reads: FxHashMap::default(),
             pending_sload: None,
             pcs_hit: Vec::new(),
@@ -1164,7 +1003,7 @@ impl TracingWithCheatcodes {
         }
     }
 
-    pub fn into_traces(self) -> revm_inspectors::tracing::CallTraceArena {
+    pub fn into_traces(self) -> evm2_inspectors::tracing::CallTraceArena {
         self.tracing.into_traces()
     }
 
@@ -1189,37 +1028,27 @@ impl TracingWithCheatcodes {
     }
 }
 
-// Implement Inspector for TracingWithCheatcodes with concrete bounds that match mainnet context
-use revm_inspector::JournalExt;
-use revm::interpreter::interpreter::EthInterpreter;
-
-impl<CTX> revm::Inspector<CTX, EthInterpreter> for TracingWithCheatcodes
-where
-    CTX: ContextTr<Journal: JournalExt>,
-{
-    fn initialize_interp(
-        &mut self,
-        interp: &mut Interpreter<EthInterpreter>,
-        context: &mut CTX,
-    ) {
-        self.cheatcode.initialize_interp(interp, context);
-        self.tracing.initialize_interp(interp, context);
+impl Inspector<BaseEvmTypes> for TracingWithCheatcodes {
+    fn inspector_config(&self) -> InspectorConfig {
+        // Every step: PCs and SLOADs are recorded here, whatever the tracer records.
+        InspectorConfig::new()
     }
 
-    fn step(&mut self, interp: &mut Interpreter<EthInterpreter>, context: &mut CTX) {
-        self.cheatcode.step(interp, context);
-        self.tracing.step(interp, context);
+    fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+        self.cheatcode.initialize_interp(interp);
+        self.tracing.initialize_interp(interp);
+    }
+
+    fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+        self.cheatcode.step(interp);
+        self.tracing.step(interp);
 
         // PC tracking: capture current PC for solver closest approach analysis
-        let pc = interp.bytecode.pc();
+        let pc = interp.pc();
 
         // Compute codehash from bytecode if we haven't already
-        // This is more reliable than trying to get it from call() context
-        if self.current_codehash.is_none() {
-            let bytecode = interp.bytecode.bytecode_slice();
-            if !bytecode.is_empty() {
-                self.current_codehash = Some(keccak256(bytecode));
-            }
+        if self.current_codehash.is_none() && !interp.original_bytecode_slice().is_empty() {
+            self.current_codehash = Some(interp.original_bytecode_hash());
         }
 
         // Track PC with current codehash (if we know it)
@@ -1228,16 +1057,10 @@ where
         }
 
         // SLOAD tracking: capture storage slot being loaded for solver state resolution
-        let bytecode = interp.bytecode.bytecode_slice();
-        let opcode = if pc < bytecode.len() { bytecode[pc] } else { 0 };
-
         const OP_SLOAD: u8 = 0x54;
-        if opcode == OP_SLOAD {
-            let stack_len = interp.stack.len();
-            if stack_len >= 1 {
-                let stack_data = interp.stack.data();
-                let slot = stack_data[stack_data.len() - 1]; // Top of stack is the slot
-                let contract_addr = interp.input.target_address();
+        if interp.opcode() == OP_SLOAD {
+            if let Some(&slot) = interp.stack().as_slice().last() {
+                let contract_addr = interp.message().destination;
                 // Record pending SLOAD - we'll capture the value in step_end
                 self.pending_sload = Some((contract_addr, slot));
                 tracing::trace!(
@@ -1248,16 +1071,13 @@ where
         }
     }
 
-    fn step_end(&mut self, interp: &mut Interpreter<EthInterpreter>, context: &mut CTX) {
-        self.cheatcode.step_end(interp, context);
-        self.tracing.step_end(interp, context);
+    fn step_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+        self.cheatcode.step_end(interp);
+        self.tracing.step_end(interp);
 
         // Capture SLOAD result: after SLOAD executes, the value is on top of stack
         if let Some((addr, slot)) = self.pending_sload.take() {
-            let stack_len = interp.stack.len();
-            if stack_len >= 1 {
-                let stack_data = interp.stack.data();
-                let value = stack_data[stack_data.len() - 1]; // Top of stack is the loaded value
+            if let Some(&value) = interp.stack().as_slice().last() {
                 self.storage_reads.insert((addr, slot), value);
                 tracing::trace!(
                     "TracingWithCheatcodes SLOAD result: addr={:?}, slot={:?}, value={:?}",
@@ -1267,72 +1087,46 @@ where
         }
     }
 
-    fn log(&mut self, context: &mut CTX, log: revm::primitives::Log) {
-        <CheatcodeInspector as revm::Inspector<CTX, EthInterpreter>>::log(&mut self.cheatcode, context, log.clone());
-        self.tracing.log(context, log);
+    fn log(&mut self, log: &alloy_primitives::Log, host: &mut evm2::Evm<'_, BaseEvmTypes>) {
+        self.cheatcode.log(log, host);
+        Inspector::<BaseEvmTypes>::log(&mut self.tracing, log, host);
     }
 
-    fn call(&mut self, context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
-        // ALWAYS call tracing first to start the trace
-        // This prevents "can't start step without starting a trace first" panic
-        let _tracing_result = self.tracing.call(context, inputs);
-
-        // Track codehash for PC recording
-        // We'll capture it in step() when we first execute bytecode since we have access to interp there
-        // For now, just mark that we're in a call
-        let target = inputs.target_address;
-        if !target.is_zero() {
-            // Compute codehash from the input bytecode if available
-            let input_bytes = inputs.input.bytes(context);
-            if !input_bytes.is_empty() {
-                // This isn't the bytecode we want - it's the calldata
-                // We need to get the codehash from the target contract
-                // Set a flag to capture in step()
-            }
-        }
-
-        // Then let cheatcode handle its logic (modifies inputs.caller for pranks, intercepts HEVM)
-        let cheatcode_result = <CheatcodeInspector as revm::Inspector<CTX, EthInterpreter>>::call(&mut self.cheatcode, context, inputs);
-
-        // If cheatcode intercepted (returned Some), use that result
-        // Otherwise, tracing's result (which is always None) is used
-        cheatcode_result
+    fn call(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>, message: &mut Message) -> Option<MessageResult> {
+        // ALWAYS call tracing first to start the trace, before the cheatcode
+        // inspector rewrites the caller for pranks or answers HEVM calls.
+        let _ = self.tracing.call(interp, message);
+        self.cheatcode.call(interp, message)
     }
 
-    fn call_end(&mut self, context: &mut CTX, inputs: &CallInputs, outcome: &mut CallOutcome) {
-        <CheatcodeInspector as revm::Inspector<CTX, EthInterpreter>>::call_end(&mut self.cheatcode, context, inputs, outcome);
-        self.tracing.call_end(context, inputs, outcome);
+    fn call_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>, message: &Message, result: &mut MessageResult) {
+        self.cheatcode.call_end(interp, message, result);
+        self.tracing.call_end(interp, message, result);
 
         // Clear current codehash when exiting a call
         // Note: this is simplified - nested calls would need a stack
         self.current_codehash = None;
     }
 
-    fn create(
-        &mut self,
-        context: &mut CTX,
-        inputs: &mut revm::interpreter::CreateInputs,
-    ) -> Option<revm::interpreter::CreateOutcome> {
+    fn create(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>, message: &mut Message) -> Option<MessageResult> {
         // ALWAYS call tracing first
-        let _tracing_result = self.tracing.create(context, inputs);
-        <CheatcodeInspector as revm::Inspector<CTX, EthInterpreter>>::create(&mut self.cheatcode, context, inputs)
+        let _ = self.tracing.create(interp, message);
+        self.cheatcode.create(interp, message)
     }
 
-    fn create_end(
+    fn create_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>, message: &Message, result: &mut MessageResult) {
+        self.cheatcode.create_end(interp, message, result);
+        self.tracing.create_end(interp, message, result);
+    }
+
+    fn selfdestruct(
         &mut self,
-        context: &mut CTX,
-        inputs: &revm::interpreter::CreateInputs,
-        outcome: &mut revm::interpreter::CreateOutcome,
+        contract: &Address,
+        target: &Address,
+        value: &U256,
+        host: &mut evm2::Evm<'_, BaseEvmTypes>,
     ) {
-        <CheatcodeInspector as revm::Inspector<CTX, EthInterpreter>>::create_end(&mut self.cheatcode, context, inputs, outcome);
-        self.tracing.create_end(context, inputs, outcome);
-    }
-
-    fn selfdestruct(&mut self, contract: Address, target: Address, value: U256) {
-        // Use fully qualified syntax to resolve the context type
-        <revm_inspectors::tracing::TracingInspector as revm::Inspector<CTX, EthInterpreter>>::selfdestruct(
-            &mut self.tracing, contract, target, value
-        );
+        Inspector::<BaseEvmTypes>::selfdestruct(&mut self.tracing, contract, target, value, host);
     }
 }
 

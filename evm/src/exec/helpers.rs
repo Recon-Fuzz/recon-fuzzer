@@ -4,39 +4,36 @@
 
 use alloy_dyn_abi::DynSolValue;
 use alloy_primitives::Bytes;
-use revm::context_interface::result::{ExecutionResult, HaltReason, Output};
+use evm2::{evm::TxResult as Evm2TxResult, interpreter::InstrStop};
 
 use crate::types::{ExecOutcome, ExecStatus, HaltKind, TxResult};
 
 use super::ExecError;
 
-/// Convert revm's result into recon's [`ExecOutcome`].
-pub fn outcome_from_revm(result: ExecutionResult) -> ExecOutcome {
-    match result {
-        ExecutionResult::Success { output, logs, gas, .. } => {
-            let (status, output) = match output {
-                Output::Call(data) => (ExecStatus::Returned, data),
-                Output::Create(data, addr) => (ExecStatus::Created(addr), data),
-            };
-            ExecOutcome { status, output, logs, gas_used: gas.total_gas_spent() }
-        }
-        ExecutionResult::Revert { output, gas, .. } => ExecOutcome {
-            status: ExecStatus::Reverted,
-            output,
-            logs: Vec::new(),
-            gas_used: gas.total_gas_spent(),
-        },
-        ExecutionResult::Halt { reason, gas, .. } => ExecOutcome {
-            status: ExecStatus::Halted(match reason {
-                HaltReason::OutOfGas(_) => HaltKind::OutOfGas,
-                HaltReason::OpcodeNotFound | HaltReason::InvalidFEOpcode => HaltKind::InvalidOpcode,
-                _ => HaltKind::Other,
-            }),
-            output: Bytes::new(),
-            logs: Vec::new(),
-            gas_used: gas.total_gas_spent(),
-        },
+/// Convert evm2's result into recon's [`ExecOutcome`].
+pub fn outcome_from_evm2(result: Evm2TxResult) -> ExecOutcome {
+    let gas_used = result.total_gas_spent;
+    let stop = result.stop;
+    if stop.is_success() {
+        let status = match result.created_address {
+            Some(addr) => ExecStatus::Created(Some(addr)),
+            None => ExecStatus::Returned,
+        };
+        return ExecOutcome { status, output: result.output, logs: result.logs, gas_used };
     }
+    let (status, output) = if stop.is_frame_revert() {
+        (ExecStatus::Reverted, result.output)
+    } else {
+        let kind = if stop.is_out_of_gas() {
+            HaltKind::OutOfGas
+        } else if matches!(stop, InstrStop::OpcodeNotFound | InstrStop::InvalidFEOpcode) {
+            HaltKind::InvalidOpcode
+        } else {
+            HaltKind::Other
+        };
+        (ExecStatus::Halted(kind), Bytes::new())
+    };
+    ExecOutcome { status, output, logs: Vec::new(), gas_used }
 }
 
 /// Classify an execution outcome into our TxResult

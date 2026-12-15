@@ -26,7 +26,7 @@ thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tokio.workspace = true
-revm = { workspace = true, features = ["std", "serde"] }
+evm2.workspace = true
 hex-literal.workspace = true
 hex.workspace = true
 chrono = "0.4"

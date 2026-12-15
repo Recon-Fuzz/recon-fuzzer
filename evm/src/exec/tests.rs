@@ -1,7 +1,6 @@
 //! Tests for EVM execution
 
 use alloy_primitives::{Address, Bytes, U256};
-use revm::Database;
 
 use crate::types::{Tx, TxCall, TxResult, INITIAL_BLOCK_NUMBER, INITIAL_TIMESTAMP};
 
@@ -20,7 +19,7 @@ fn test_fund_account() {
     let addr = Address::repeat_byte(0x42);
     state.fund_account(addr, U256::from(1000));
 
-    let balance = state.db.basic(addr).ok().flatten().map(|a| a.balance);
+    let balance = state.db.account(addr).map(|a| a.balance);
     assert_eq!(balance, Some(U256::from(1000)));
 }
 
@@ -69,7 +68,7 @@ use alloy_sol_types::SolCall;
 use crate::coverage::{CoverageMap, MetadataToCodehash};
 
 fn balance(state: &mut EvmState, addr: Address) -> U256 {
-    state.db.basic(addr).ok().flatten().map(|a| a.balance).unwrap_or(U256::ZERO)
+    state.db.account(addr).map(|a| a.balance).unwrap_or(U256::ZERO)
 }
 
 /// CALLER -> slot 0, CALLVALUE -> slot 1, STOP.

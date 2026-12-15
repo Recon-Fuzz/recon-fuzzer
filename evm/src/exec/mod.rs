@@ -1,8 +1,7 @@
-//! EVM execution using REVM
-//!
-//! Implements transaction execution with REVM integration
+//! EVM execution on evm2
 
 mod helpers;
+mod runner;
 mod state;
 mod transaction;
 
@@ -10,8 +9,7 @@ mod transaction;
 mod tests;
 
 use alloy_primitives::{Address, Bytes, B256, U256};
-use revm::bytecode::Bytecode;
-use revm::state::AccountInfo;
+use evm2::{bytecode::Bytecode, AccountInfo};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -25,6 +23,11 @@ pub use helpers::{classify_execution_result, encode_call};
 
 // Re-export CoverageMap from coverage module
 pub use crate::coverage::CoverageMap;
+
+/// Stack size for threads that run the EVM. evm2 recurses on the native stack
+/// for each call frame; Foundry runs its EVM threads with 32 MiB
+/// (foundry-rs/foundry#18263).
+pub const EVM_THREAD_STACK_SIZE: usize = 32 * 1024 * 1024;
 
 /// Coverage info for a single opcode: (opcode index, stack depth bits, tx result bits)
 /// Note: In Map, key is PC (serving as opcode index)
@@ -185,13 +188,7 @@ impl EvmState {
         // Simple bytecode that just returns (STOP opcode)
         // 0x00 = STOP
         let hevm_code = Bytecode::new_raw(Bytes::from_static(&[0x00]));
-        let hevm_info = AccountInfo {
-            balance: U256::ZERO,
-            nonce: 0,
-            code_hash: hevm_code.hash_slow(),
-            code: Some(hevm_code),
-            account_id: Default::default(),
-        };
+        let hevm_info = AccountInfo::new(U256::ZERO, 0, hevm_code.hash_slow(), Some(hevm_code));
         state.db.insert_account_info(hevm_addr, hevm_info);
 
         state
@@ -247,13 +244,7 @@ impl EvmState {
         // Deploy HEVM cheatcode stub
         let hevm_addr = crate::cheatcodes::HEVM_ADDRESS;
         let hevm_code = Bytecode::new_raw(Bytes::from_static(&[0x00]));
-        let hevm_info = AccountInfo {
-            balance: U256::ZERO,
-            nonce: 0,
-            code_hash: hevm_code.hash_slow(),
-            code: Some(hevm_code),
-            account_id: Default::default(),
-        };
+        let hevm_info = AccountInfo::new(U256::ZERO, 0, hevm_code.hash_slow(), Some(hevm_code));
         state.db.insert_account_info(hevm_addr, hevm_info);
 
         Ok(state)

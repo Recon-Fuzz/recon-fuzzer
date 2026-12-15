@@ -1378,7 +1378,7 @@ impl Commandable for WebObservableState {
             let tx_payload: recon_web::TxPayload = tx.into();
 
             // Execute with tracing
-            match replay_vm.exec_tx_with_revm_tracing(tx) {
+            match replay_vm.exec_tx_with_tracing(tx) {
                 Ok((result, mut traces, storage_changes, _storage_reads, output_bytes, logs, _pcs)) => {
                     // Extract vm.label() calls from traces
                     let extracted_labels = evm::tracing::extract_labels_from_traces(&traces);
@@ -1389,7 +1389,7 @@ impl Commandable for WebObservableState {
 
                     // Format traces
                     let trace_output = evm::tracing::format_traces_decoded_with_state(
-                        &mut traces, &mut decoder, &mut replay_vm.db, true
+                        &mut traces, &mut decoder, &replay_vm.db, true
                     );
 
                     // Build call trace entries from trace output (simplified - parse the formatted string)

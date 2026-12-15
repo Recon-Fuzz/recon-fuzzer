@@ -4,9 +4,7 @@
 
 use alloy_primitives::{Address, Bytes, Log, B256, U256};
 use rustc_hash::FxHashSet;
-use revm::bytecode::Bytecode;
-use revm::state::AccountInfo;
-use revm::Database;
+use evm2::{bytecode::Bytecode, AccountInfo};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -15,18 +13,18 @@ use super::EvmState;
 impl EvmState {
     /// Get account nonce
     pub fn get_nonce(&mut self, addr: Address) -> u64 {
-        match self.db.basic(addr) {
-            Ok(Some(info)) => info.nonce,
-            _ => 0,
+        match self.db.account(addr) {
+            Some(info) => info.nonce,
+            None => 0,
         }
     }
 
     /// Set account nonce (used to avoid address collisions during library deployment)
     pub fn set_nonce(&mut self, addr: Address, nonce: u64) {
         // Get existing account info or create default
-        let mut info = match self.db.basic(addr) {
-            Ok(Some(info)) => info,
-            _ => AccountInfo::default(),
+        let mut info = match self.db.account(addr) {
+            Some(info) => info,
+            None => AccountInfo::default(),
         };
         info.nonce = nonce;
 
@@ -36,11 +34,11 @@ impl EvmState {
 
     /// Ensure an account exists in the database
     /// If the account doesn't exist, create it with a large balance
-    /// This prevents REVM panics when replaying corpus transactions with unknown senders
+    /// so corpus transactions from unknown senders can pay their value
     pub fn ensure_account_exists(&mut self, addr: Address) {
-        let exists = match self.db.basic(addr) {
-            Ok(Some(info)) => !info.is_empty(),
-            _ => false,
+        let exists = match self.db.account(addr) {
+            Some(info) => !info.is_empty(),
+            None => false,
         };
 
         if !exists {
@@ -52,24 +50,22 @@ impl EvmState {
 
     /// Increment account nonce
     pub fn increment_nonce(&mut self, addr: Address) {
-        let current = match self.db.basic(addr) {
-            Ok(Some(info)) => info,
-            _ => AccountInfo::default(),
+        let current = match self.db.account(addr) {
+            Some(info) => info,
+            None => AccountInfo::default(),
         };
-        let new_info = AccountInfo {
-            nonce: current.nonce + 1,
-            ..current
-        };
+        let nonce = current.nonce + 1;
+        let new_info = current.with_nonce(nonce);
         self.db.insert_account_info(addr, new_info);
     }
 
     /// Fund an account with ETH
     pub fn fund_account(&mut self, addr: Address, balance: U256) {
-        let current = match self.db.basic(addr) {
-            Ok(Some(info)) => info,
-            _ => AccountInfo::default(),
+        let current = match self.db.account(addr) {
+            Some(info) => info,
+            None => AccountInfo::default(),
         };
-        let new_info = AccountInfo { balance, ..current };
+        let new_info = current.with_balance(balance);
         self.db.insert_account_info(addr, new_info);
     }
 
@@ -78,18 +74,13 @@ impl EvmState {
         let bytecode = Bytecode::new_raw(code);
         let code_hash = bytecode.hash_slow();
 
-        let current = match self.db.basic(addr) {
-            Ok(Some(info)) => info,
-            _ => AccountInfo::default(),
+        let current = match self.db.account(addr) {
+            Some(info) => info,
+            None => AccountInfo::default(),
         };
 
-        let new_info = AccountInfo {
-            code_hash,
-            code: Some(bytecode),
-            nonce: if current.nonce == 0 { 1 } else { current.nonce },
-            balance: current.balance,
-            account_id: current.account_id,
-        };
+        let nonce = if current.nonce == 0 { 1 } else { current.nonce };
+        let new_info = AccountInfo::new(current.balance, nonce, code_hash, Some(bytecode));
         self.db.insert_account_info(addr, new_info);
     }
 
@@ -101,9 +92,9 @@ impl EvmState {
     /// Get the code hash at an address (for mapping to contract names)
     /// Returns KECCAK_EMPTY for accounts without code
     pub fn get_code_hash(&mut self, addr: Address) -> B256 {
-        match self.db.basic(addr) {
-            Ok(Some(info)) => info.code_hash,
-            _ => revm::primitives::KECCAK_EMPTY,
+        match self.db.account(addr) {
+            Some(info) => info.code_hash,
+            None => alloy_primitives::KECCAK256_EMPTY,
         }
     }
 
@@ -155,8 +146,7 @@ impl EvmState {
     /// Get storage value at a specific slot for an address
     /// Returns None if the account doesn't exist or slot hasn't been written
     pub fn get_storage(&mut self, addr: Address, slot: U256) -> Option<U256> {
-        // Use Database trait's storage method
-        self.db.storage(addr, slot).ok()
+        self.db.get_storage(addr, slot)
     }
 
     /// Register a storage layout for a specific address.

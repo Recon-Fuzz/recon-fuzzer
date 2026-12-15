@@ -20,6 +20,3 @@ pub enum ForkError {
     #[error("Rate limited")]
     RateLimited,
 }
-
-// Implement DBErrorMarker so ForkError can be used as Database::Error
-impl revm::database::DBErrorMarker for ForkError {}
