@@ -6,9 +6,11 @@ use alloy_primitives::{Address, Bytes, TxKind, U256};
 use revm::bytecode::Bytecode;
 use revm::context_interface::result::{ExecutionResult, Output};
 use revm::state::AccountInfo;
+use revm::handler::MainnetContext;
 use revm::{Context, Database, DatabaseCommit, InspectEvm, MainBuilder, MainContext};
 use rustc_hash::FxHashMap;
 
+use crate::fork::ForkableDb;
 use crate::types::{Tx, TxCall, TxResult};
 
 use super::helpers::{classify_execution_result, encode_call};
@@ -90,33 +92,22 @@ impl EvmState {
             .with_state_diffs();
         let mut tracing_inspector = RevmTracingInspector::new(tracing_config);
 
-        let ctx = Context::mainnet()
-            .with_db(&mut self.db)
-            .modify_cfg_chained(|cfg| {
-                cfg.chain_id = chain_id;
-                cfg.limit_contract_code_size = Some(usize::MAX);
-                cfg.limit_contract_initcode_size = Some(usize::MAX);
-                cfg.disable_balance_check = true;
-                cfg.disable_block_gas_limit = true;
-                cfg.disable_eip3607 = true;
-                cfg.disable_base_fee = true;
-                cfg.tx_gas_limit_cap = Some(u64::MAX);
-            })
-            .modify_tx_chained(|tx_env| {
-                tx_env.caller = deployer;
-                tx_env.kind = TxKind::Call(target_addr); // CALL, not CREATE
-                tx_env.value = U256::ZERO; // Value already set on account
-                tx_env.data = Bytes::new(); // No calldata - init code runs directly
-                tx_env.gas_limit = gas_limit;
-                tx_env.nonce = nonce;
-                tx_env.gas_price = 0;
-                tx_env.chain_id = Some(chain_id);
-            })
-            .modify_block_chained(|block| {
-                block.number = U256::from(block_number);
-                block.timestamp = U256::from(timestamp);
-                block.gas_limit = gas_limit;
-            });
+        let ctx = build_context(
+            &mut self.db,
+            ExecEnv {
+                caller: deployer,
+                kind: TxKind::Call(target_addr),
+                value: U256::ZERO,
+                data: Bytes::new(),
+                gas_limit,
+                nonce,
+                gas_price: 0,
+                chain_id,
+                block_number: U256::from(block_number),
+                timestamp: U256::from(timestamp),
+                block_gas_limit: gas_limit,
+            },
+        );
 
         let tx_env = ctx.tx.clone();
 
@@ -275,33 +266,22 @@ impl EvmState {
         let tracing_config = TracingInspectorConfig::default_parity().with_state_diffs();
         let mut inspector = RevmTracingInspector::new(tracing_config);
 
-        let ctx = Context::mainnet()
-            .with_db(&mut self.db)
-            .modify_cfg_chained(|cfg| {
-                cfg.chain_id = chain_id;
-                cfg.limit_contract_code_size = Some(usize::MAX);
-                cfg.limit_contract_initcode_size = Some(usize::MAX);
-                cfg.disable_balance_check = true;
-                cfg.disable_block_gas_limit = true;
-                cfg.disable_eip3607 = true;
-                cfg.disable_base_fee = true;
-                cfg.tx_gas_limit_cap = Some(u64::MAX);
-            })
-            .modify_tx_chained(|tx_env| {
-                tx_env.caller = deployer;
-                tx_env.kind = TxKind::Call(target_addr);
-                tx_env.value = U256::ZERO;
-                tx_env.data = Bytes::new();
-                tx_env.gas_limit = gas_limit;
-                tx_env.nonce = nonce;
-                tx_env.gas_price = 0;
-                tx_env.chain_id = Some(chain_id);
-            })
-            .modify_block_chained(|block| {
-                block.number = U256::from(block_number);
-                block.timestamp = U256::from(timestamp);
-                block.gas_limit = gas_limit;
-            });
+        let ctx = build_context(
+            &mut self.db,
+            ExecEnv {
+                caller: deployer,
+                kind: TxKind::Call(target_addr),
+                value: U256::ZERO,
+                data: Bytes::new(),
+                gas_limit,
+                nonce,
+                gas_price: 0,
+                chain_id,
+                block_number: U256::from(block_number),
+                timestamp: U256::from(timestamp),
+                block_gas_limit: gas_limit,
+            },
+        );
 
         let tx_env = ctx.tx.clone();
 
@@ -415,33 +395,22 @@ impl EvmState {
         }
 
         // Use REVM's MainBuilder to create and execute with inspector
-        let ctx = Context::mainnet()
-            .with_db(&mut self.db)
-            .modify_cfg_chained(|cfg| {
-                cfg.chain_id = chain_id;
-                cfg.limit_contract_code_size = Some(usize::MAX); // Unlimited contract size
-                cfg.limit_contract_initcode_size = Some(usize::MAX); // Unlimited init code size
-                cfg.disable_balance_check = true;
-                cfg.disable_block_gas_limit = true;
-                cfg.disable_eip3607 = true; // Allow txs from accounts with code
-                cfg.disable_base_fee = true; // Allow zero gas price
-                cfg.tx_gas_limit_cap = Some(u64::MAX);
-            })
-            .modify_tx_chained(|tx_env| {
-                tx_env.caller = caller;
-                tx_env.kind = kind;
-                tx_env.value = value;
-                tx_env.data = calldata;
-                tx_env.gas_limit = gas_limit;
-                tx_env.nonce = nonce;
-                tx_env.gas_price = tx.gasprice.saturating_to();
-                tx_env.chain_id = Some(chain_id);
-            })
-            .modify_block_chained(|block| {
-                block.number = block_number;
-                block.timestamp = block_timestamp;
-                block.gas_limit = 1_000_000_000_000; // 1 trillion gas for large contracts
-            });
+        let ctx = build_context(
+            &mut self.db,
+            ExecEnv {
+                caller,
+                kind,
+                value,
+                data: calldata,
+                gas_limit,
+                nonce,
+                gas_price: tx.gasprice.saturating_to(),
+                chain_id,
+                block_number,
+                timestamp: block_timestamp,
+                block_gas_limit: 1_000_000_000_000,
+            },
+        );
 
         // Capture tx_env before building to pass to inspect_tx()
         let tx_env = ctx.tx.clone();
@@ -585,33 +554,22 @@ impl EvmState {
             );
         }
 
-        let ctx = Context::mainnet()
-            .with_db(&mut self.db)
-            .modify_cfg_chained(|cfg| {
-                cfg.chain_id = chain_id;
-                cfg.limit_contract_code_size = Some(usize::MAX); // Unlimited contract size
-                cfg.limit_contract_initcode_size = Some(usize::MAX); // Unlimited init code size
-                cfg.disable_balance_check = true;
-                cfg.disable_block_gas_limit = true;
-                cfg.disable_eip3607 = true; // Allow txs from accounts with code
-                cfg.disable_base_fee = true; // Allow zero gas price
-                cfg.tx_gas_limit_cap = Some(u64::MAX);
-            })
-            .modify_tx_chained(|tx_env| {
-                tx_env.caller = caller;
-                tx_env.kind = kind;
-                tx_env.value = value;
-                tx_env.data = calldata;
-                tx_env.gas_limit = gas_limit;
-                tx_env.nonce = nonce;
-                tx_env.gas_price = tx.gasprice.saturating_to();
-                tx_env.chain_id = Some(chain_id);
-            })
-            .modify_block_chained(|block| {
-                block.number = block_number;
-                block.timestamp = block_timestamp;
-                block.gas_limit = 1_000_000_000_000; // 1 trillion gas for large contracts
-            });
+        let ctx = build_context(
+            &mut self.db,
+            ExecEnv {
+                caller,
+                kind,
+                value,
+                data: calldata,
+                gas_limit,
+                nonce,
+                gas_price: tx.gasprice.saturating_to(),
+                chain_id,
+                block_number,
+                timestamp: block_timestamp,
+                block_gas_limit: 1_000_000_000_000,
+            },
+        );
 
         // Capture tx_env for parity (though strict manual capture not needed if inspector works)
         let tx_env = ctx.tx.clone();
@@ -760,33 +718,22 @@ impl EvmState {
             );
         }
 
-        let ctx = Context::mainnet()
-            .with_db(&mut self.db)
-            .modify_cfg_chained(|cfg| {
-                cfg.chain_id = chain_id;
-                cfg.limit_contract_code_size = Some(usize::MAX); // Unlimited contract size
-                cfg.limit_contract_initcode_size = Some(usize::MAX); // Unlimited init code size
-                cfg.disable_balance_check = true;
-                cfg.disable_block_gas_limit = true;
-                cfg.disable_eip3607 = true; // Allow txs from accounts with code
-                cfg.disable_base_fee = true; // Allow zero gas price
-                cfg.tx_gas_limit_cap = Some(u64::MAX);
-            })
-            .modify_tx_chained(|tx_env| {
-                tx_env.caller = caller;
-                tx_env.kind = kind;
-                tx_env.value = value;
-                tx_env.data = calldata;
-                tx_env.gas_limit = gas_limit;
-                tx_env.nonce = nonce;
-                tx_env.gas_price = tx.gasprice.saturating_to();
-                tx_env.chain_id = Some(chain_id);
-            })
-            .modify_block_chained(|block| {
-                block.number = block_number;
-                block.timestamp = block_timestamp;
-                block.gas_limit = 1_000_000_000_000; // 1 trillion gas for large contracts
-            });
+        let ctx = build_context(
+            &mut self.db,
+            ExecEnv {
+                caller,
+                kind,
+                value,
+                data: calldata,
+                gas_limit,
+                nonce,
+                gas_price: tx.gasprice.saturating_to(),
+                chain_id,
+                block_number,
+                timestamp: block_timestamp,
+                block_gas_limit: 1_000_000_000_000,
+            },
+        );
 
         let tx_env = ctx.tx.clone();
 
@@ -1090,33 +1037,22 @@ impl EvmState {
             });
         }
 
-        let ctx = Context::mainnet()
-            .with_db(&mut self.db)
-            .modify_cfg_chained(|cfg| {
-                cfg.chain_id = chain_id;
-                cfg.limit_contract_code_size = Some(usize::MAX);
-                cfg.limit_contract_initcode_size = Some(usize::MAX);
-                cfg.disable_balance_check = true;
-                cfg.disable_block_gas_limit = true;
-                cfg.disable_eip3607 = true;
-                cfg.disable_base_fee = true;
-                cfg.tx_gas_limit_cap = Some(u64::MAX);
-            })
-            .modify_tx_chained(|tx_env| {
-                tx_env.caller = caller;
-                tx_env.kind = kind;
-                tx_env.value = value;
-                tx_env.data = calldata;
-                tx_env.gas_limit = gas_limit;
-                tx_env.nonce = nonce;
-                tx_env.gas_price = tx.gasprice.saturating_to();
-                tx_env.chain_id = Some(chain_id);
-            })
-            .modify_block_chained(|block| {
-                block.number = block_number;
-                block.timestamp = block_timestamp;
-                block.gas_limit = 1_000_000_000_000;
-            });
+        let ctx = build_context(
+            &mut self.db,
+            ExecEnv {
+                caller,
+                kind,
+                value,
+                data: calldata,
+                gas_limit,
+                nonce,
+                gas_price: tx.gasprice.saturating_to(),
+                chain_id,
+                block_number,
+                timestamp: block_timestamp,
+                block_gas_limit: 1_000_000_000_000,
+            },
+        );
 
         let tx_env = ctx.tx.clone();
 
@@ -1212,4 +1148,53 @@ impl EvmState {
             pcs_hit,
         ))
     }
+}
+
+/// The per-execution values of the revm context built by [`build_context`].
+struct ExecEnv {
+    caller: Address,
+    kind: TxKind,
+    value: U256,
+    data: Bytes,
+    gas_limit: u64,
+    nonce: u64,
+    gas_price: u128,
+    chain_id: u64,
+    block_number: U256,
+    timestamp: U256,
+    block_gas_limit: u64,
+}
+
+/// The revm context every execution in this file runs in. Besides the values in
+/// `env`, it lifts the contract and initcode size limits and the per-tx gas cap
+/// (EIP-7825, on by default since Osaka), and turns off the balance, block gas
+/// limit, EIP-3607 (sender has code) and base fee checks.
+fn build_context(db: &mut ForkableDb, env: ExecEnv) -> MainnetContext<&mut ForkableDb> {
+    Context::mainnet()
+        .with_db(db)
+        .modify_cfg_chained(|cfg| {
+            cfg.chain_id = env.chain_id;
+            cfg.limit_contract_code_size = Some(usize::MAX);
+            cfg.limit_contract_initcode_size = Some(usize::MAX);
+            cfg.disable_balance_check = true;
+            cfg.disable_block_gas_limit = true;
+            cfg.disable_eip3607 = true;
+            cfg.disable_base_fee = true;
+            cfg.tx_gas_limit_cap = Some(u64::MAX);
+        })
+        .modify_tx_chained(|tx_env| {
+            tx_env.caller = env.caller;
+            tx_env.kind = env.kind;
+            tx_env.value = env.value;
+            tx_env.data = env.data;
+            tx_env.gas_limit = env.gas_limit;
+            tx_env.nonce = env.nonce;
+            tx_env.gas_price = env.gas_price;
+            tx_env.chain_id = Some(env.chain_id);
+        })
+        .modify_block_chained(|block| {
+            block.number = env.block_number;
+            block.timestamp = env.timestamp;
+            block.gas_limit = env.block_gas_limit;
+        })
 }
