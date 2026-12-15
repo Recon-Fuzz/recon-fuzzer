@@ -804,13 +804,9 @@ impl Inspector<BaseEvmTypes> for CombinedInspector {
         );
 
         // CheatcodeInspector answers HEVM calls (it never lets one through) and
-        // applies pranks to the rest. When it short-circuits the call, balance
-        // the call_depth incremented at the top of this hook.
-        let result = self.cheatcode.call(interp, message);
-        if result.is_some() && self.call_depth > 0 {
-            self.call_depth -= 1;
-        }
-        result
+        // applies pranks to the rest. `call_end` runs for a call answered here
+        // too, and decrements the depth then.
+        self.cheatcode.call(interp, message)
     }
 
     fn call_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>, message: &Message, result: &mut MessageResult) {
