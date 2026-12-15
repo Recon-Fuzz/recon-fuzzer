@@ -2,7 +2,7 @@
 //!
 
 use alloy::dyn_abi::DynSolValue;
-use alloy_primitives::{Address, Bytes, U256};
+use alloy_primitives::{Address, Bytes, Log, U256};
 use serde::{Deserialize, Serialize};
 
 // Re-export constants from primitives for backwards compatibility
@@ -174,6 +174,42 @@ impl Tx {
     pub fn is_useless_no_call(&self) -> bool {
         self.call.is_no_call() && self.delay == (0, 0)
     }
+}
+
+/// What the last executed transaction did, in terms that don't depend on the
+/// EVM backend. Stored as `EvmState::last_result`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecOutcome {
+    pub status: ExecStatus,
+    /// On success, the call's return data or the code a create returned; on
+    /// revert, the revert data; after a halt, empty.
+    pub output: Bytes,
+    /// Logs emitted, kept only when the transaction succeeded.
+    pub logs: Vec<Log>,
+    /// Gas spent by the transaction.
+    pub gas_used: u64,
+}
+
+/// How a transaction ended. See [`ExecOutcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecStatus {
+    /// A call that returned or stopped.
+    Returned,
+    /// A create that returned, with the new contract's address if one was deployed.
+    Created(Option<Address>),
+    /// Ended by `REVERT`.
+    Reverted,
+    /// Halted with an exceptional stop.
+    Halted(HaltKind),
+}
+
+/// The halt reasons recon tells apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HaltKind {
+    OutOfGas,
+    /// `INVALID` (0xFE) or an undefined opcode: how `assert` failed before 0.8.
+    InvalidOpcode,
+    Other,
 }
 
 /// Transaction execution result

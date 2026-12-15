@@ -6,44 +6,68 @@ use alloy_dyn_abi::DynSolValue;
 use alloy_primitives::Bytes;
 use revm::context_interface::result::{ExecutionResult, HaltReason, Output};
 
-use crate::types::TxResult;
+use crate::types::{ExecOutcome, ExecStatus, HaltKind, TxResult};
 
 use super::ExecError;
 
-/// Classify REVM execution result into our TxResult
-pub fn classify_execution_result(result: &ExecutionResult) -> TxResult {
+/// Convert revm's result into recon's [`ExecOutcome`].
+pub fn outcome_from_revm(result: ExecutionResult) -> ExecOutcome {
     match result {
-        ExecutionResult::Success { output, .. } => match output {
-            Output::Call(data) => {
-                if data.len() >= 32 {
-                    let last_byte = data[31];
-                    if last_byte == 1 {
-                        TxResult::ReturnTrue
-                    } else if last_byte == 0 {
-                        TxResult::ReturnFalse
-                    } else {
-                        TxResult::Stop
-                    }
+        ExecutionResult::Success { output, logs, gas, .. } => {
+            let (status, output) = match output {
+                Output::Call(data) => (ExecStatus::Returned, data),
+                Output::Create(data, addr) => (ExecStatus::Created(addr), data),
+            };
+            ExecOutcome { status, output, logs, gas_used: gas.total_gas_spent() }
+        }
+        ExecutionResult::Revert { output, gas, .. } => ExecOutcome {
+            status: ExecStatus::Reverted,
+            output,
+            logs: Vec::new(),
+            gas_used: gas.total_gas_spent(),
+        },
+        ExecutionResult::Halt { reason, gas, .. } => ExecOutcome {
+            status: ExecStatus::Halted(match reason {
+                HaltReason::OutOfGas(_) => HaltKind::OutOfGas,
+                HaltReason::OpcodeNotFound | HaltReason::InvalidFEOpcode => HaltKind::InvalidOpcode,
+                _ => HaltKind::Other,
+            }),
+            output: Bytes::new(),
+            logs: Vec::new(),
+            gas_used: gas.total_gas_spent(),
+        },
+    }
+}
+
+/// Classify an execution outcome into our TxResult
+pub fn classify_execution_result(outcome: &ExecOutcome) -> TxResult {
+    match outcome.status {
+        ExecStatus::Returned => {
+            let data = &outcome.output;
+            if data.len() >= 32 {
+                let last_byte = data[31];
+                if last_byte == 1 {
+                    TxResult::ReturnTrue
+                } else if last_byte == 0 {
+                    TxResult::ReturnFalse
                 } else {
                     TxResult::Stop
                 }
+            } else {
+                TxResult::Stop
             }
-            Output::Create(_, addr) => {
-                if addr.is_some() {
-                    TxResult::Stop
-                } else {
-                    TxResult::ErrorRevert
-                }
+        }
+        ExecStatus::Created(addr) => {
+            if addr.is_some() {
+                TxResult::Stop
+            } else {
+                TxResult::ErrorRevert
             }
-        },
-        ExecutionResult::Revert { .. } => TxResult::ErrorRevert,
-        ExecutionResult::Halt { reason, .. } => match reason {
-            HaltReason::OutOfGas(_) => TxResult::ErrorOutOfGas,
-            HaltReason::OpcodeNotFound | HaltReason::InvalidFEOpcode => {
-                TxResult::ErrorAssertionFailed
-            }
-            _ => TxResult::ErrorRevert,
-        },
+        }
+        ExecStatus::Reverted => TxResult::ErrorRevert,
+        ExecStatus::Halted(HaltKind::OutOfGas) => TxResult::ErrorOutOfGas,
+        ExecStatus::Halted(HaltKind::InvalidOpcode) => TxResult::ErrorAssertionFailed,
+        ExecStatus::Halted(HaltKind::Other) => TxResult::ErrorRevert,
     }
 }
 

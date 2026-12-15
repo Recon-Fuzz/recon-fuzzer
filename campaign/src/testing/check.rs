@@ -5,7 +5,7 @@ use alloy_primitives::{Address, I256};
 use super::verdict::{self, Outcome, PropertyGoal};
 use super::types::{CallTestPredicate, EchidnaTest, TestState, TestType, TestValue};
 use evm::exec::EvmState;
-use evm::types::{Tx, TxResult};
+use evm::types::{ExecOutcome, ExecStatus, HaltKind, Tx, TxResult};
 
 /// Check an echidna test after executing a transaction sequence
 pub fn check_etest(
@@ -90,7 +90,10 @@ fn check_property(
     // with the property call's own result.
     let last_tx_succeeded = matches!(
         vm.last_result,
-        Some(revm::context_interface::result::ExecutionResult::Success { .. })
+        Some(ExecOutcome {
+            status: ExecStatus::Returned | ExecStatus::Created(_),
+            ..
+        })
     );
 
     let tx = Tx::call(name, vec![], sender, addr, (0, 0));
@@ -149,13 +152,11 @@ impl AssertionSignals {
 /// Single source of truth for the assertion-test path. Mirrors `Echidna.Test.checkStatefulAssertion`'s `isAssertionFailure` + `eventFailure`,
 /// with the documented nested-frame superset described on [`AssertionSignals::any`].
 pub fn extract_assertion_signals(vm: &EvmState) -> AssertionSignals {
-    use revm::context_interface::result::{ExecutionResult, HaltReason};
-
     let invalid_opcode = vm.last_nested_invalid_fe
         || matches!(
             vm.last_result,
-            Some(ExecutionResult::Halt {
-                reason: HaltReason::InvalidFEOpcode | HaltReason::OpcodeNotFound,
+            Some(ExecOutcome {
+                status: ExecStatus::Halted(HaltKind::InvalidOpcode),
                 ..
             })
         );
@@ -163,7 +164,7 @@ pub fn extract_assertion_signals(vm: &EvmState) -> AssertionSignals {
     let assert_panic = vm.last_nested_panic_1
         || matches!(
             &vm.last_result,
-            Some(ExecutionResult::Revert { output, .. })
+            Some(ExecOutcome { status: ExecStatus::Reverted, output, .. })
                 if output.len() >= 4 + 32
                     && output[..4] == hex_literal::hex!("4e487b71")
                     // Panic code 1 = assertion failure

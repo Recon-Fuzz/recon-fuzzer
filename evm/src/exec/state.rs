@@ -2,10 +2,9 @@
 //!
 //! Contains nonce management, funding, code setting, and result queries.
 
-use alloy_primitives::{Address, Bytes, B256, U256};
+use alloy_primitives::{Address, Bytes, Log, B256, U256};
 use rustc_hash::FxHashSet;
 use revm::bytecode::Bytecode;
-use revm::context_interface::result::{ExecutionResult, Output};
 use revm::state::AccountInfo;
 use revm::Database;
 use std::collections::HashMap;
@@ -110,33 +109,22 @@ impl EvmState {
 
     /// Get the output bytes of the last transaction
     pub fn get_last_output(&self) -> Bytes {
-        match &self.last_result {
-            Some(ExecutionResult::Success { output, .. }) => match output {
-                Output::Call(data) => data.clone(),
-                Output::Create(data, _) => data.clone(),
-            },
-            Some(ExecutionResult::Revert { output, .. }) => output.clone(),
-            _ => Bytes::new(),
-        }
+        self.last_result
+            .as_ref()
+            .map_or_else(Bytes::new, |r| r.output.clone())
     }
 
     /// Get the logs of the last transaction
-    pub fn get_last_logs(&self) -> Vec<revm::primitives::Log> {
-        match &self.last_result {
-            Some(ExecutionResult::Success { logs, .. }) => logs.clone(),
-            _ => Vec::new(),
-        }
+    pub fn get_last_logs(&self) -> Vec<Log> {
+        self.last_result
+            .as_ref()
+            .map_or_else(Vec::new, |r| r.logs.clone())
     }
 
     /// Get the gas used by the last transaction
     /// Returns 0 if no transaction has been executed or if gas info is unavailable
     pub fn get_last_gas_used(&self) -> u64 {
-        match &self.last_result {
-            Some(ExecutionResult::Success { gas, .. }) => gas.total_gas_spent(),
-            Some(ExecutionResult::Revert { gas, .. }) => gas.total_gas_spent(),
-            Some(ExecutionResult::Halt { gas, .. }) => gas.total_gas_spent(),
-            None => 0,
-        }
+        self.last_result.as_ref().map_or(0, |r| r.gas_used)
     }
 
     /// Get the calldata of the last transaction (for assertion test precision)

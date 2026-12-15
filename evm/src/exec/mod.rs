@@ -11,7 +11,6 @@ mod tests;
 
 use alloy_primitives::{Address, Bytes, B256, U256};
 use revm::bytecode::Bytecode;
-use revm::context_interface::result::ExecutionResult;
 use revm::state::AccountInfo;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
@@ -19,7 +18,7 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::fork::{ForkError, ForkableDb};
-use crate::types::{INITIAL_BLOCK_NUMBER, INITIAL_TIMESTAMP};
+use crate::types::{ExecOutcome, INITIAL_BLOCK_NUMBER, INITIAL_TIMESTAMP};
 
 // Re-export helpers for external use
 pub use helpers::{classify_execution_result, encode_call};
@@ -68,7 +67,7 @@ pub struct EvmState {
     pub gas_limit: u64,
 
     /// Result of the last transaction execution
-    pub last_result: Option<ExecutionResult>,
+    pub last_result: Option<ExecOutcome>,
 
     /// Calldata of the last transaction (for assertion test precision)
     pub last_calldata: Bytes,

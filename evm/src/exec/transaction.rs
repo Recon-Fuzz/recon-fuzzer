@@ -11,9 +11,9 @@ use revm::{Context, Database, DatabaseCommit, InspectEvm, MainBuilder, MainConte
 use rustc_hash::FxHashMap;
 
 use crate::fork::ForkableDb;
-use crate::types::{Tx, TxCall, TxResult};
+use crate::types::{ExecOutcome, ExecStatus, Tx, TxCall, TxResult};
 
-use super::helpers::{classify_execution_result, encode_call};
+use super::helpers::{classify_execution_result, encode_call, outcome_from_revm};
 use super::{CoverageMap, EvmState, ExecError};
 
 impl EvmState {
@@ -422,7 +422,7 @@ impl EvmState {
                 .map_err(|e| ExecError::EvmError(format!("{:?}", e)))?
         };
 
-        let execution_result = result_and_state.result;
+        let execution_result = outcome_from_revm(result_and_state.result);
         let tx_result = classify_execution_result(&execution_result);
 
         // Propagate any-depth assertion-failure flags from the cheatcode
@@ -581,7 +581,7 @@ impl EvmState {
                 .map_err(|e| ExecError::EvmError(format!("{:?}", e)))?
         };
 
-        let execution_result = result_and_state.result;
+        let execution_result = outcome_from_revm(result_and_state.result);
         let tx_result = classify_execution_result(&execution_result);
         tracing::debug!("Tx result: {:?}", tx_result);
 
@@ -596,7 +596,7 @@ impl EvmState {
 
         // 4. Handle State Commit (Same logic as exec_tx)
         if tx_result.is_revert() || tx_result.is_error() {
-            if let Some(ExecutionResult::Revert { output, .. }) = &self.last_result {
+            if let Some(ExecOutcome { status: ExecStatus::Reverted, output, .. }) = &self.last_result {
                 tracing::debug!("Revert output: {}", hex::encode(output));
             }
             self.block_number = initial_block;
@@ -761,7 +761,7 @@ impl EvmState {
             .map(|c| std::mem::take(&mut c.captured_records))
             .unwrap_or_default();
 
-        let execution_result = result_and_state.result;
+        let execution_result = outcome_from_revm(result_and_state.result);
         let tx_result = classify_execution_result(&execution_result);
 
         // Check if assume() failed
@@ -1063,21 +1063,12 @@ impl EvmState {
                 .map_err(|e| ExecError::EvmError(format!("{:?}", e)))?
         };
 
-        let execution_result = result_and_state.result;
+        let execution_result = outcome_from_revm(result_and_state.result);
         let tx_result = classify_execution_result(&execution_result);
 
         // Extract output bytes and logs
-        let (output_bytes, logs) = match &execution_result {
-            ExecutionResult::Success { output, logs, .. } => {
-                let out = match output {
-                    Output::Call(data) => data.clone(),
-                    Output::Create(data, _) => data.clone(),
-                };
-                (out, logs.clone())
-            }
-            ExecutionResult::Revert { output, .. } => (output.clone(), vec![]),
-            ExecutionResult::Halt { .. } => (Bytes::new(), vec![]),
-        };
+        let output_bytes = execution_result.output.clone();
+        let logs = execution_result.logs.clone();
 
         // Extract storage changes
         let mut storage_changes = Vec::new();
