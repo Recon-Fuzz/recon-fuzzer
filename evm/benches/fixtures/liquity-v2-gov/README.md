@@ -11,7 +11,13 @@ Input for `evm/benches/liquity.rs`, which compares the revm and evm2 backends on
 ## Provenance
 
 - Target: `https://github.com/scfuzzbench/liquity-V2-gov-scfuzzbench`, commit `5610870e7e91fe6e29f8cfb0c0ae316fe9784e10` (scfuzzbench `benchmarks/targets.json`), solc 0.8.24 from its `foundry.toml`.
-- Not generated yet. When it is, record here: the recon-fuzzer commit that recorded the corpus, the forge version, the seed, and the `liquity fixture` lines the bench prints.
+- Corpus recorded 2026-12-15 by recon-fuzzer `8f7ce5c` (release build) with forge 1.10.1, seed 1, 8 workers, 900 s, using the command below. The run made 19,987,418 calls (about 20.4k/s), reached 24,201 unique instructions and kept 29 sequences; 20 of them (1,963 transactions) fit in the fixture.
+- Replay on revm, as the bench prints it:
+
+  ```
+  liquity fixture (Full): 20 sequences, 1963 txs, 785 reverted, 0 exec errors, 17812 coverage points
+  liquity fixture (Edge): 20 sequences, 1963 txs, 785 reverted, 0 exec errors, 1629 coverage points
+  ```
 
 ## Regenerating
 
@@ -23,7 +29,7 @@ Regenerate only on purpose. Both sides of a comparison must use the same files.
    ```bash
    FOUNDRY_DYNAMIC_TEST_LINKING=false timeout --signal=SIGINT 900 \
      recon fuzz . --format text --config echidna.yaml --contract CryticTester \
-     --workers 8 --corpus-dir <empty dir> --shrink-limit 1 --seed 1
+     --workers 8 --corpus-dir <empty dir> --shrink-limit 1 --test-limit 1000000000 --seed 1
    ```
 
 3. Write the fixture from the build output and the corpus:
