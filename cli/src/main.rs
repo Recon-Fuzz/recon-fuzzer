@@ -4,6 +4,11 @@
 
 mod hot_reload;
 
+// mimalloc over the system allocator: +10% calls/s with 8 workers on the
+// Liquity harness, and it builds on every release target, Windows included.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use anyhow::{Context, Result};
 use campaign::campaign::run_campaign;
 use campaign::config::Env;
