@@ -11,7 +11,7 @@ mod source;
 pub use inspector::{
     build_codehash_map, compute_metadata_hash, coverage_points, coverage_stats, num_codehashes,
     lookup_codehash, CombinedInspector, CoverageMap, CoverageMode, DeploymentPcCounter,
-    MetadataToCodehash, Touch, TracingWithCheatcodes, TOUCHED_INITIAL_CAPACITY,
+    LocalCoverage, MetadataToCodehash, Touch, TracingWithCheatcodes, TOUCHED_INITIAL_CAPACITY,
 };
 
 // Re-export all public items from source (source-level LCOV and HTML reports)

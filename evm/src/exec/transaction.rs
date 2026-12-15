@@ -478,14 +478,22 @@ impl EvmState {
         let track_result = track_result && !edge_mode;
         let mut has_new_coverage = false;
 
-        if !inspector.touched.is_empty() {
-            // The result bit goes on the transaction's last pc (Full mode only).
-            let last = inspector.last_touch;
-            let touched = &inspector.touched;
-            let codes = &inspector.contracts.keys;
+        let crate::coverage::CombinedInspector { touched, contracts, local, last_touch, .. } =
+            inspector;
+        let depth_bit = |depth: u32| if depth < 64 { 1u64 << depth } else { 1u64 << 63 };
+        // The result bit goes on the transaction's last pc (Full mode only).
+        let is_last =
+            |t: &crate::coverage::Touch| track_result && Some((t.code, t.key)) == *last_touch;
+        let result_of = |t: &crate::coverage::Touch| is_last(t).then_some(result_bit);
+        local.bind(coverage_ref);
+        let known_locally = touched
+            .iter()
+            .all(|t| local.covers(t, edge_mode, depth_bit(t.depth), result_of(t)));
+
+        if !known_locally {
+            let touched = &*touched;
+            let codes = &contracts.keys;
             let len = touched.len();
-            let depth_bit = |depth: u32| if depth < 64 { 1u64 << depth } else { 1u64 << 63 };
-            let is_last = |t: &crate::coverage::Touch| track_result && Some((t.code, t.key)) == last;
 
             // First pass: check if any of our coverage might be new (with read lock).
             // Consecutive entries usually share a code, so fetch the contract's map once per run.
@@ -544,6 +552,11 @@ impl EvmState {
                     }
                     i = j;
                 }
+            }
+
+            // The shared map now holds all of these.
+            for t in touched {
+                local.record(t, edge_mode, depth_bit(t.depth), result_of(t));
             }
         }
 

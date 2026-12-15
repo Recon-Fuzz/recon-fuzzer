@@ -574,6 +574,69 @@ impl ContractTable {
     }
 }
 
+/// A worker's dense view of the shared [`CoverageMap`]: only bits it has
+/// seen the shared map hold, so a transaction whose entries are all here adds
+/// nothing and skips the shared map and its lock. Indexed by [`ContractTable`]
+/// id, so it is reset with the table, and when the shared map is replaced.
+#[derive(Debug, Clone, Default)]
+pub struct LocalCoverage {
+    /// The shared map these bits came from. A `Weak` keeps its allocation
+    /// from being reused by a new map while this view exists.
+    map: std::sync::Weak<parking_lot::RwLock<CoverageMap>>,
+    /// Full mode: `[contract id][pc]` -> (depth bits, result bits).
+    full: Vec<Vec<(u64, u64)>>,
+    /// Edge mode: markers seen, per contract id.
+    edge: Vec<FxHashSet<u64>>,
+}
+
+impl LocalCoverage {
+    /// Points the view at `map`, clearing it if that's a different map.
+    pub fn bind(&mut self, map: &std::sync::Arc<parking_lot::RwLock<CoverageMap>>) {
+        if !std::ptr::eq(self.map.as_ptr(), std::sync::Arc::as_ptr(map)) {
+            *self = Self { map: std::sync::Arc::downgrade(map), ..Self::default() };
+        }
+    }
+
+    /// Whether the shared map is known to hold `t`'s depth bit, and
+    /// `result_bit` if given.
+    #[inline]
+    pub fn covers(&self, t: &Touch, edge: bool, depth_bit: u64, result_bit: Option<u64>) -> bool {
+        if edge {
+            return self.edge.get(t.code as usize).is_some_and(|set| set.contains(&t.key));
+        }
+        let Some(&(depths, results)) =
+            self.full.get(t.code as usize).and_then(|pcs| pcs.get(t.key as usize))
+        else {
+            return false;
+        };
+        depths & depth_bit != 0 && result_bit.is_none_or(|bit| results & bit != 0)
+    }
+
+    /// Records that the shared map holds `t`'s bits.
+    pub fn record(&mut self, t: &Touch, edge: bool, depth_bit: u64, result_bit: Option<u64>) {
+        let code = t.code as usize;
+        if edge {
+            if self.edge.len() <= code {
+                self.edge.resize_with(code + 1, FxHashSet::default);
+            }
+            self.edge[code].insert(t.key);
+            return;
+        }
+        if self.full.len() <= code {
+            self.full.resize_with(code + 1, Vec::new);
+        }
+        let pcs = &mut self.full[code];
+        let pc = t.key as usize;
+        if pcs.len() <= pc {
+            pcs.resize(pc + 1, (0, 0));
+        }
+        pcs[pc].0 |= depth_bit;
+        if let Some(bit) = result_bit {
+            pcs[pc].1 |= bit;
+        }
+    }
+}
+
 /// Combined inspector for coverage tracking AND cheatcode handling
 #[derive(Debug, Clone)]
 pub struct CombinedInspector {
@@ -583,6 +646,8 @@ pub struct CombinedInspector {
     /// row here, the first time a frame (or a CREATE) meets it. Kept across
     /// transactions; `Touch::code` is an id into it.
     pub contracts: ContractTable,
+    /// Coverage this worker knows the shared map holds, by contract id.
+    pub local: LocalCoverage,
     /// Current call depth (number of nested CALL frames)
     /// Incremented in call(), decremented in call_end()
     /// this tracks `length vm.frames`
@@ -638,6 +703,7 @@ impl CombinedInspector {
         Self {
             touched: Vec::with_capacity(TOUCHED_INITIAL_CAPACITY),
             contracts: ContractTable::default(),
+            local: LocalCoverage::default(),
             call_depth: 0, // Start at 0, incremented on first call
             nested_panic_1: false,
             nested_invalid_fe: false,
@@ -663,6 +729,7 @@ impl CombinedInspector {
         Self {
             touched: Vec::with_capacity(TOUCHED_INITIAL_CAPACITY),
             contracts: ContractTable::default(),
+            local: LocalCoverage::default(),
             call_depth: 0,
             nested_panic_1: false,
             nested_invalid_fe: false,
@@ -695,6 +762,7 @@ impl CombinedInspector {
         if !std::sync::Arc::ptr_eq(&self.metadata_to_codehash, metadata_to_codehash) {
             self.metadata_to_codehash = metadata_to_codehash.clone();
             self.contracts = ContractTable::default();
+            self.local = LocalCoverage::default();
         }
     }
 
