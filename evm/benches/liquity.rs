@@ -15,6 +15,11 @@
 //!   cargo bench -p evm --bench liquity
 //!   cargo bench -p evm --bench liquity -- --save-baseline main
 //!   cargo bench -p evm --bench liquity -- --baseline main
+//!
+//! With `LIQUITY_COVERAGE_DUMP=<dir>`, the report replay also writes its
+//! coverage map to `<dir>/coverage-{full,edge}.json`, as sorted
+//! `[codehash, pc, depth bits, result bits]` entries, so two backends can be
+//! diffed point by point.
 
 use std::{fs, hint::black_box, path::Path, sync::Arc, time::Duration};
 
@@ -124,6 +129,17 @@ fn report(fx: &Fixture, initial: &EvmState, mode: CoverageMode) -> Arc<RwLock<Co
         fx.corpus.len(),
         fx.n_txs
     );
+    if let Some(dir) = std::env::var_os("LIQUITY_COVERAGE_DUMP") {
+        let mut entries: Vec<(B256, usize, u64, u64)> = cov
+            .read()
+            .iter()
+            .flat_map(|(hash, pcs)| pcs.iter().map(move |(&pc, &(d, r))| (*hash, pc, d, r)))
+            .collect();
+        entries.sort_unstable();
+        let path = Path::new(&dir).join(format!("coverage-{}.json", format!("{mode:?}").to_lowercase()));
+        fs::write(&path, serde_json::to_string(&entries).unwrap()).unwrap();
+        eprintln!("wrote {}", path.display());
+    }
     cov
 }
 
