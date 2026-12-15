@@ -502,8 +502,20 @@ pub struct EdgeFrame {
     pub just_jumped: bool,
     /// PC of the previous opcode in this frame.
     pub last_pc: u64,
-    /// Contract key for this frame, resolved once on the first opcode.
-    pub codehash: B256,
+    /// Code id of this frame (an index into `CombinedInspector::codes`), set
+    /// with the entry marker. `None` exits are recorded under `B256::ZERO`.
+    pub code: Option<u32>,
+}
+
+/// One coverage entry recorded during a transaction. `code` indexes
+/// [`CombinedInspector::codes`]; `key` is the pc in Full mode and the medusa
+/// marker in Edge mode, where `depth` is always 0. 16 bytes; `code` comes
+/// first in the sort order, so a sorted buffer groups each contract's entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Touch {
+    pub code: u32,
+    pub depth: u32,
+    pub key: u64,
 }
 
 /// Initial capacity for touched Vec - avoids reallocation for most transactions
@@ -516,8 +528,11 @@ const PANIC_SELECTOR: [u8; 4] = [0x4e, 0x48, 0x7b, 0x71];
 /// Combined inspector for coverage tracking AND cheatcode handling
 #[derive(Debug, Clone)]
 pub struct CombinedInspector {
-    /// Coverage data: (codehash, pc, call_depth)
-    pub touched: Vec<(B256, usize, u64)>,
+    /// Coverage entries of the current transaction, in execution order.
+    pub touched: Vec<Touch>,
+    /// Coverage keys of the codes run this transaction, indexed by `Touch::code`.
+    pub codes: Vec<B256>,
+    code_ids: FxHashMap<B256, u32>,
     /// Current call depth (number of nested CALL frames)
     /// Incremented in call(), decremented in call_end()
     /// this tracks `length vm.frames`
@@ -552,7 +567,16 @@ pub struct CombinedInspector {
     /// Coverage key of the running frame at each call depth, resolved once in
     /// `initialize_interp` so `step` doesn't look it up per opcode. `None` for
     /// a frame that records nothing.
-    frame_codes: Vec<Option<B256>>,
+    frame_codes: Vec<Option<u32>>,
+    /// Full mode: index into `seen` of the running frame at each call depth.
+    frame_seen: Vec<u32>,
+    /// Full mode: per (code id, depth), a bitset of the pcs already pushed to
+    /// `touched` this transaction, so a loop records each pc once.
+    seen: Vec<Vec<u64>>,
+    seen_ids: FxHashMap<(u32, u32), u32>,
+    /// Full mode: the transaction's last stepped `(code id, pc)`, which gets
+    /// the result bit. `touched` holds each pc once, so its last entry isn't it.
+    pub last_touch: Option<(u32, u64)>,
     /// Stack of codehashes for nested CREATE contexts
     /// When CREATE is called, we compute and push the init code's codehash
     /// This ensures we track the correct codehash during constructor execution
@@ -569,6 +593,8 @@ impl CombinedInspector {
     pub fn new() -> Self {
         Self {
             touched: Vec::with_capacity(TOUCHED_INITIAL_CAPACITY),
+            codes: Vec::new(),
+            code_ids: FxHashMap::default(),
             call_depth: 0, // Start at 0, incremented on first call
             nested_panic_1: false,
             nested_invalid_fe: false,
@@ -580,6 +606,10 @@ impl CombinedInspector {
             coverage_mode: CoverageMode::Full,
             edge_frames: Vec::new(),
             frame_codes: Vec::new(),
+            frame_seen: Vec::new(),
+            seen: Vec::new(),
+            seen_ids: FxHashMap::default(),
+            last_touch: None,
             create_codehash_stack: Vec::new(),
         }
     }
@@ -590,6 +620,8 @@ impl CombinedInspector {
     ) -> Self {
         Self {
             touched: Vec::with_capacity(TOUCHED_INITIAL_CAPACITY),
+            codes: Vec::new(),
+            code_ids: FxHashMap::default(),
             call_depth: 0,
             nested_panic_1: false,
             nested_invalid_fe: false,
@@ -601,6 +633,10 @@ impl CombinedInspector {
             coverage_mode: CoverageMode::Full,
             edge_frames: Vec::new(),
             frame_codes: Vec::new(),
+            frame_seen: Vec::new(),
+            seen: Vec::new(),
+            seen_ids: FxHashMap::default(),
+            last_touch: None,
             create_codehash_stack: Vec::new(),
         }
     }
@@ -660,6 +696,11 @@ impl CombinedInspector {
     #[inline]
     pub fn reset_for_new_tx(&mut self) {
         self.touched.clear();
+        self.codes.clear();
+        self.code_ids.clear();
+        self.seen.clear();
+        self.seen_ids.clear();
+        self.last_touch = None;
         self.bytecode_ptr_cache.clear();
         self.created_addresses.clear();
         self.call_depth = 0;
@@ -721,9 +762,18 @@ impl CombinedInspector {
         Some(codehash)
     }
 
-    /// The running frame's coverage key, as resolved in `initialize_interp`.
+    /// The id of `codehash` in `codes`, added on first use.
+    fn code_id(&mut self, codehash: B256) -> u32 {
+        let codes = &mut self.codes;
+        *self.code_ids.entry(codehash).or_insert_with(|| {
+            codes.push(codehash);
+            (codes.len() - 1) as u32
+        })
+    }
+
+    /// The running frame's code id, as resolved in `initialize_interp`.
     #[inline]
-    fn current_code(&self) -> Option<B256> {
+    fn current_code(&self) -> Option<u32> {
         self.frame_codes.get(self.call_depth as usize).copied().flatten()
     }
 
@@ -732,9 +782,9 @@ impl CombinedInspector {
     /// medusa's model — an edge already encodes where control came from — so
     /// it is pinned to 0.
     fn push_edge(&mut self, marker: u64) {
-        if let Some(codehash) = self.current_code() {
-            self.edge_frames[self.call_depth as usize].codehash = codehash;
-            self.touched.push((codehash, marker as usize, 0));
+        if let Some(code) = self.current_code() {
+            self.edge_frames[self.call_depth as usize].code = Some(code);
+            self.touched.push(Touch { code, key: marker, depth: 0 });
         }
     }
 
@@ -776,7 +826,27 @@ impl Inspector<BaseEvmTypes> for CombinedInspector {
         if self.frame_codes.len() <= depth {
             self.frame_codes.resize(depth + 1, None);
         }
-        self.frame_codes[depth] = self.frame_codehash(interp);
+        let code = self.frame_codehash(interp).map(|codehash| self.code_id(codehash));
+        self.frame_codes[depth] = code;
+
+        // FULL MODE: pick this frame's pc bitset, sized to cover its code.
+        if let (CoverageMode::Full, Some(code)) = (self.coverage_mode, code) {
+            let next = self.seen.len() as u32;
+            let set = *self.seen_ids.entry((code, depth as u32)).or_insert(next);
+            if set == next {
+                self.seen.push(Vec::new());
+            }
+            // An executed pc is at most the code length (the implicit STOP).
+            let words = (interp.original_bytecode_slice().len() >> 6) + 1;
+            let bits = &mut self.seen[set as usize];
+            if bits.len() < words {
+                bits.resize(words, 0);
+            }
+            if self.frame_seen.len() <= depth {
+                self.frame_seen.resize(depth + 1, 0);
+            }
+            self.frame_seen[depth] = set;
+        }
 
         // EDGE MODE: medusa's `OnOpcode` for a frame's first opcode:
         //   frame.lastPC = pc;  frame.justJumped = op == JUMP || op == JUMPI
@@ -816,9 +886,16 @@ impl Inspector<BaseEvmTypes> for CombinedInspector {
 
         // NOT stack_len (EVM operand stack 0-1024) which was causing 44% coverage gap
         let depth = self.call_depth;
-        if let Some(codehash) = self.current_code() {
-            // PERF: Use push instead of insert - deduplication happens at end of tx
-            self.touched.push((codehash, pc, depth));
+        if let Some(code) = self.current_code() {
+            // Push each (code, depth, pc) once per transaction.
+            let set = self.frame_seen[depth as usize] as usize;
+            let word = &mut self.seen[set][pc >> 6];
+            let bit = 1u64 << (pc & 63);
+            if *word & bit == 0 {
+                *word |= bit;
+                self.touched.push(Touch { code, key: pc as u64, depth: depth as u32 });
+            }
+            self.last_touch = Some((code, pc as u64));
         }
     }
 
@@ -891,7 +968,11 @@ impl Inspector<BaseEvmTypes> for CombinedInspector {
                         edge::RETURN_MARKER_XOR
                     };
                     let marker = edge::marker(frame.last_pc, xor);
-                    self.touched.push((frame.codehash, marker as usize, 0));
+                    let code = match frame.code {
+                        Some(code) => code,
+                        None => self.code_id(B256::ZERO),
+                    };
+                    self.touched.push(Touch { code, key: marker, depth: 0 });
                 }
                 // The slot is reused by the next frame at this depth.
                 self.edge_frames[depth] = EdgeFrame::default();
@@ -1310,7 +1391,7 @@ mod tests {
         let mut inspector = CombinedInspector::new();
 
         // Add some data
-        inspector.touched.push((B256::ZERO, 100, 1));
+        inspector.touched.push(Touch { code: 0, key: 100, depth: 1 });
         inspector.call_depth = 5;
         inspector.created_addresses.push(Address::ZERO);
 
@@ -1328,7 +1409,7 @@ mod tests {
 
         // Add data to grow the vec
         for i in 0..1000 {
-            inspector.touched.push((B256::ZERO, i, 1));
+            inspector.touched.push(Touch { code: 0, key: i, depth: 1 });
         }
 
         let capacity_before = inspector.touched.capacity();

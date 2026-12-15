@@ -459,47 +459,34 @@ impl EvmState {
         let mut has_new_coverage = false;
 
         if !inspector.touched.is_empty() {
-            let len = inspector.touched.len();
+            // The result bit goes on the transaction's last pc (Full mode only).
+            let last = inspector.last_touch;
             let touched = &inspector.touched;
+            let codes = &inspector.codes;
+            let len = touched.len();
+            let depth_bit = |depth: u32| if depth < 64 { 1u64 << depth } else { 1u64 << 63 };
+            let is_last = |t: &crate::coverage::Touch| track_result && Some((t.code, t.key)) == last;
 
             // First pass: check if any of our coverage might be new (with read lock).
-            // Consecutive opcodes in the same call frame share a codehash, so fetch the
-            // per-contract map once per contiguous run instead of per opcode (the outer
-            // FxHashMap<B256,_> lookup on a 32-byte key was repeated for every opcode).
+            // Consecutive entries usually share a code, so fetch the contract's map once per run.
             let might_have_new = {
                 let coverage = coverage_ref.read();
                 let mut found_new = false;
                 let mut i = 0;
                 'outer: while i < len {
-                    let codehash = touched[i].0;
-                    let contract_cov = coverage.get(&codehash);
+                    let code = touched[i].code;
+                    let contract_cov = coverage.get(&codes[code as usize]);
                     let mut j = i;
-                    while j < len && touched[j].0 == codehash {
-                        let (_, pc, stack_depth) = touched[j];
-                        let depth_bit = if stack_depth < 64 {
-                            1u64 << stack_depth
-                        } else {
-                            1u64 << 63
+                    while j < len && touched[j].code == code {
+                        let t = &touched[j];
+                        let is_new = match contract_cov.and_then(|cc| cc.get(&(t.key as usize))) {
+                            // Edge mode pins depth to 0, so this reads as "marker never seen".
+                            Some(&(depths, results)) => {
+                                (depths & depth_bit(t.depth)) == 0
+                                    || (is_last(t) && (results & result_bit) == 0)
+                            }
+                            None => true, // New codehash or pc = new coverage
                         };
-
-                        // Result bit ONLY checked for last PC
-                        let is_last_pc = j == len - 1;
-
-                        let is_new = match contract_cov {
-                            Some(cc) => match cc.get(&pc) {
-                                Some(&(depths, results)) => {
-                                    // Edge mode pins depth to 0, so `depth_bit` is
-                                    // always 1 and this reads as "marker never seen".
-                                    let new_depth = (depths & depth_bit) == 0;
-                                    let new_result =
-                                        is_last_pc && track_result && (results & result_bit) == 0;
-                                    new_depth || new_result
-                                }
-                                None => true, // New PC = new coverage
-                            },
-                            None => true, // New codehash = new coverage
-                        };
-
                         if is_new {
                             found_new = true;
                             break 'outer;
@@ -512,38 +499,25 @@ impl EvmState {
             };
 
             // Second pass: ONLY if we might have new coverage, take write lock and merge.
-            // Same run-grouping — one outer entry() per contiguous codehash run.
             if might_have_new {
                 let mut coverage = coverage_ref.write();
                 let mut i = 0;
                 while i < len {
-                    let codehash = touched[i].0;
-                    let contract_cov = coverage.entry(codehash).or_insert_with(FxHashMap::default);
+                    let code = touched[i].code;
+                    let contract_cov =
+                        coverage.entry(codes[code as usize]).or_insert_with(FxHashMap::default);
                     let mut j = i;
-                    while j < len && touched[j].0 == codehash {
-                        let (_, pc, stack_depth) = touched[j];
-                        let depth_bit = if stack_depth < 64 {
-                            1u64 << stack_depth
-                        } else {
-                            1u64 << 63
-                        };
-
-                        // Result bit ONLY applied to last PC
-                        let is_last_pc = j == len - 1;
-
-                        let entry = contract_cov.entry(pc).or_insert((0, 0));
-                        let new_depth = (entry.0 & depth_bit) == 0;
-                        let new_result =
-                            is_last_pc && track_result && (entry.1 & result_bit) == 0;
-
-                        if new_depth || new_result {
+                    while j < len && touched[j].code == code {
+                        let t = &touched[j];
+                        let bit = depth_bit(t.depth);
+                        let entry = contract_cov.entry(t.key as usize).or_insert((0, 0));
+                        let set_result = is_last(t);
+                        if (entry.0 & bit) == 0 || (set_result && (entry.1 & result_bit) == 0) {
                             has_new_coverage = true;
                         }
-
-                        // Always update depth bit for all PCs
-                        entry.0 |= depth_bit;
+                        entry.0 |= bit;
                         // Result bit ONLY for last PC, and never for out-of-gas
-                        if is_last_pc && track_result {
+                        if set_result {
                             entry.1 |= result_bit;
                         }
                         j += 1;
