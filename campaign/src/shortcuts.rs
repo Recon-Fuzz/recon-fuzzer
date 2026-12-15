@@ -181,6 +181,7 @@ fn execute_with_call_capture(
     let block_number = alloy_primitives::U256::from(vm.block_number);
     let block_timestamp = alloy_primitives::U256::from(vm.timestamp);
     let gas_limit = vm.gas_limit;
+    let chain_id = vm.chain_id;
 
     // Create our call capture inspector
     let mut inspector = CallCaptureInspector::new(target);
@@ -188,15 +189,19 @@ fn execute_with_call_capture(
     let ctx = Context::mainnet()
         .with_db(&mut vm.db)
         .modify_cfg_chained(|cfg| {
+            cfg.chain_id = chain_id;
             cfg.limit_contract_code_size = Some(usize::MAX);
             cfg.limit_contract_initcode_size = Some(usize::MAX);
             cfg.disable_balance_check = true;
             cfg.disable_block_gas_limit = true;
             cfg.disable_eip3607 = true;
             cfg.disable_base_fee = true;
+            // Without this, Osaka's 2^24 cap rejects the 1e12 gas limit below.
+            cfg.tx_gas_limit_cap = Some(u64::MAX);
         })
         .modify_tx_chained(|tx_env| {
             tx_env.caller = caller;
+            tx_env.chain_id = Some(chain_id);
             tx_env.kind = TxKind::Call(target);
             tx_env.value = alloy_primitives::U256::ZERO;
             tx_env.data = calldata;
