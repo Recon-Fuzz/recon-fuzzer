@@ -12,7 +12,6 @@ use revm::{
     },
     Inspector,
 };
-use revm::context_interface::journaled_state::account::JournaledAccountTr;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::cheatcodes::{CheatcodeInspector, CheatcodeState, HEVM_ADDRESS};
@@ -900,95 +899,6 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedIn
                         was_precompile_called: false,
                         charged_new_account_state_gas: false,
                     });
-                }
-
-                // Handle deal(address, uint256) - requires DB access
-                use crate::cheatcodes::dealCall;
-                use revm::context_interface::JournalTr;
-                if selector == dealCall::SELECTOR {
-                    if let Ok(decoded) = dealCall::abi_decode(&input_data) {
-                        // Load account mutably from the journal
-                        if let Ok(mut account_load) = context.journal_mut().load_account_mut(decoded.who) {
-                            account_load.data.set_balance(decoded.newBalance);
-                        }
-
-                        // Decrement call_depth since we're returning early
-                        if self.call_depth > 0 {
-                            self.call_depth -= 1;
-                        }
-                        return Some(CallOutcome {
-                            result: InterpreterResult {
-                                result: InstructionResult::Return,
-                                output: Bytes::new(),
-                                gas: Gas::new(inputs.gas_limit),
-                            },
-                            memory_offset: inputs.return_memory_offset.clone(),
-                            precompile_call_logs: vec![],
-                            was_precompile_called: false,
-                            charged_new_account_state_gas: false,
-                        });
-                    }
-                }
-
-                // Handle etch(address, bytes) - requires DB access to set bytecode
-                use crate::cheatcodes::etchCall;
-                use revm::bytecode::Bytecode;
-                if selector == etchCall::SELECTOR {
-                    if let Ok(decoded) = etchCall::abi_decode(&input_data) {
-                        // First, ensure the account exists in the journal by loading it
-                        // This creates the account if it doesn't exist
-                        let _ = context.journal_mut().load_account_mut(decoded.target);
-
-                        // Now use journal's set_code_with_hash to properly set bytecode
-                        let bytecode = Bytecode::new_raw(decoded.code.clone());
-                        let code_hash = bytecode.hash_slow();
-                        context.journal_mut().set_code_with_hash(decoded.target, bytecode, code_hash);
-                        tracing::debug!("vm.etch: set code at {:?}, len={}, hash={:?}", decoded.target, decoded.code.len(), code_hash);
-
-                        // Decrement call_depth since we're returning early
-                        if self.call_depth > 0 {
-                            self.call_depth -= 1;
-                        }
-                        return Some(CallOutcome {
-                            result: InterpreterResult {
-                                result: InstructionResult::Return,
-                                output: Bytes::new(),
-                                gas: Gas::new(inputs.gas_limit),
-                            },
-                            memory_offset: inputs.return_memory_offset.clone(),
-                            precompile_call_logs: vec![],
-                            was_precompile_called: false,
-                            charged_new_account_state_gas: false,
-                        });
-                    }
-                }
-            }
-
-            // Handle generateCalls(uint256 count) - return pre-generated calldatas
-            if input_data.len() >= 4 {
-                use crate::cheatcodes::generateCallsCall;
-                use alloy_sol_types::SolCall;
-                if &input_data[..4] == generateCallsCall::SELECTOR {
-                    if let Ok(decoded) = generateCallsCall::abi_decode(&input_data) {
-                        let count = decoded.count.try_into().unwrap_or(0usize);
-                        let output = self.cheatcode.generate_calls(count);
-
-                        // Decrement call_depth since we're returning early
-                        if self.call_depth > 0 {
-                            self.call_depth -= 1;
-                        }
-                        return Some(CallOutcome {
-                            result: InterpreterResult {
-                                result: InstructionResult::Return,
-                                output,
-                                gas: Gas::new(inputs.gas_limit),
-                            },
-                            memory_offset: inputs.return_memory_offset.clone(),
-                            precompile_call_logs: vec![],
-                            was_precompile_called: false,
-                            charged_new_account_state_gas: false,
-                        });
-                    }
                 }
             }
 
