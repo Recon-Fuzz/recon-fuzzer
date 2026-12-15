@@ -2,7 +2,7 @@
 target/
 **/*.rs.bk
 *.pdb
-Cargo.lock
+browser-fuzzer/Cargo.lock
 
 # IDE
 .idea/
