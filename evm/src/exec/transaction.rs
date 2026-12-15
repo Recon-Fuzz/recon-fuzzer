@@ -14,6 +14,11 @@ use super::helpers::{classify_execution_result, encode_call};
 use super::runner::{run_tx, ExecEnv, Executed};
 use super::{CoverageMap, EvmState, ExecError};
 
+thread_local! {
+    static COV_INSPECTOR: std::cell::RefCell<Option<Box<crate::coverage::CombinedInspector>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The block and time to restore if a transaction reverts.
 #[derive(Clone, Copy)]
 struct Restore {
@@ -388,11 +393,26 @@ impl EvmState {
         coverage_ref: &std::sync::Arc<parking_lot::RwLock<CoverageMap>>,
         codehash_map: &std::sync::Arc<parking_lot::RwLock<crate::coverage::MetadataToCodehash>>,
     ) -> Result<(TxResult, bool), ExecError> {
+        // One coverage inspector per thread, reused so its buffers and code
+        // resolutions outlive the transaction. Taken out for the run, so a
+        // nested call or a panic just gets a fresh one.
+        let mut inspector = COV_INSPECTOR.with(|cell| cell.borrow_mut().take()).unwrap_or_else(|| {
+            Box::new(crate::coverage::CombinedInspector::with_codehash_map(codehash_map.clone()))
+        });
+        inspector.begin_tx(codehash_map, self.coverage_mode);
+        let result = self.check_new_cov_with(tx, coverage_ref, &mut inspector);
+        COV_INSPECTOR.with(|cell| *cell.borrow_mut() = Some(inspector));
+        result
+    }
+
+    fn check_new_cov_with(
+        &mut self,
+        tx: &Tx,
+        coverage_ref: &std::sync::Arc<parking_lot::RwLock<CoverageMap>>,
+        inspector: &mut crate::coverage::CombinedInspector,
+    ) -> Result<(TxResult, bool), ExecError> {
         let Some((env, prepared)) = self.prepare(tx)? else { return Ok((TxResult::Stop, false)) };
 
-        let mut inspector =
-            crate::coverage::CombinedInspector::with_codehash_map(codehash_map.clone());
-        inspector.set_coverage_mode(self.coverage_mode);
         inspector.cheatcode.storage_layouts = self.storage_layouts.clone();
         inspector.cheatcode.available_layouts = self.available_layouts.clone();
         // Context for vm.generateCalls() (on-demand reentrancy testing)
@@ -401,7 +421,7 @@ impl EvmState {
         let Executed { outcome, committed, created, storage_diff } = run_tx(
             &mut self.db,
             env,
-            &mut inspector,
+            inspector,
             |i| i.cheatcode_state().assume_failed,
         )?;
 
@@ -462,7 +482,7 @@ impl EvmState {
             // The result bit goes on the transaction's last pc (Full mode only).
             let last = inspector.last_touch;
             let touched = &inspector.touched;
-            let codes = &inspector.codes;
+            let codes = &inspector.contracts.keys;
             let len = touched.len();
             let depth_bit = |depth: u32| if depth < 64 { 1u64 << depth } else { 1u64 << 63 };
             let is_last = |t: &crate::coverage::Touch| track_result && Some((t.code, t.key)) == last;

@@ -502,13 +502,13 @@ pub struct EdgeFrame {
     pub just_jumped: bool,
     /// PC of the previous opcode in this frame.
     pub last_pc: u64,
-    /// Code id of this frame (an index into `CombinedInspector::codes`), set
+    /// Contract id of this frame (an index into `ContractTable::keys`), set
     /// with the entry marker. `None` exits are recorded under `B256::ZERO`.
     pub code: Option<u32>,
 }
 
-/// One coverage entry recorded during a transaction. `code` indexes
-/// [`CombinedInspector::codes`]; `key` is the pc in Full mode and the medusa
+/// One coverage entry recorded during a transaction. `code` is a
+/// [`ContractTable`] id; `key` is the pc in Full mode and the medusa
 /// marker in Edge mode, where `depth` is always 0. 16 bytes; `code` comes
 /// first in the sort order, so a sorted buffer groups each contract's entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -525,14 +525,64 @@ pub const TOUCHED_INITIAL_CAPACITY: usize = 4096;
 /// Selector keccak256("Panic(uint256)")[..4] — Solidity 0.8+ Panic revert prefix.
 const PANIC_SELECTOR: [u8; 4] = [0x4e, 0x48, 0x7b, 0x71];
 
+/// Codes by dense id, with their coverage key as a column. Keyed by runtime
+/// code hash, as Echidna, Foundry's edge coverage and driller key theirs;
+/// codes that share a compile-time codehash share a coverage key.
+#[derive(Debug, Clone, Default)]
+pub struct ContractTable {
+    ids: FxHashMap<B256, u32>,
+    /// Coverage key (compile-time codehash) of each id.
+    pub keys: Vec<B256>,
+}
+
+impl ContractTable {
+    /// The id of the code hashed `code_hash`, adding a row the first time.
+    fn id(
+        &mut self,
+        code_hash: B256,
+        bytecode: &[u8],
+        metadata_to_codehash: &parking_lot::RwLock<MetadataToCodehash>,
+    ) -> u32 {
+        if let Some(&id) = self.ids.get(&code_hash) {
+            return id;
+        }
+        let key = resolve_codehash(&metadata_to_codehash.read(), bytecode).unwrap_or_else(|| {
+            // Unknown code: group by length, so proxies and constructor
+            // arguments don't each make a new contract.
+            let mut len_bytes = [0u8; 32];
+            len_bytes[24..32].copy_from_slice(&(bytecode.len() as u64).to_be_bytes());
+            B256::from(len_bytes)
+        });
+        self.push(code_hash, key)
+    }
+
+    /// The row with coverage key `B256::ZERO`, for an Edge exit marker of a
+    /// frame whose entry recorded no code.
+    fn zero_id(&mut self) -> u32 {
+        // No code hashes to zero, so this can't collide with a real row.
+        match self.ids.get(&B256::ZERO) {
+            Some(&id) => id,
+            None => self.push(B256::ZERO, B256::ZERO),
+        }
+    }
+
+    fn push(&mut self, code_hash: B256, key: B256) -> u32 {
+        let id = self.keys.len() as u32;
+        self.keys.push(key);
+        self.ids.insert(code_hash, id);
+        id
+    }
+}
+
 /// Combined inspector for coverage tracking AND cheatcode handling
 #[derive(Debug, Clone)]
 pub struct CombinedInspector {
     /// Coverage entries of the current transaction, in execution order.
     pub touched: Vec<Touch>,
-    /// Coverage keys of the codes run this transaction, indexed by `Touch::code`.
-    pub codes: Vec<B256>,
-    code_ids: FxHashMap<B256, u32>,
+    /// Contract table: each code this worker has run gets a dense id, its
+    /// row here, the first time a frame (or a CREATE) meets it. Kept across
+    /// transactions; `Touch::code` is an id into it.
+    pub contracts: ContractTable,
     /// Current call depth (number of nested CALL frames)
     /// Incremented in call(), decremented in call_end()
     /// this tracks `length vm.frames`
@@ -544,14 +594,6 @@ pub struct CombinedInspector {
     /// Set to true if any sub-call halted with `InvalidFEOpcode` — the older
     /// encoding for `assert` (0xfe). Detection is one match arm in `call_end`.
     pub nested_invalid_fe: bool,
-    /// Cache of metadata_hash -> compile-time codehash
-    /// NOTE: We key by metadata_hash (bytecode identity) not address, because for DELEGATECALL
-    /// the same address can execute different bytecode (caller vs library)
-    pub codehash_cache: FxHashMap<B256, B256>,
-    /// Fast cache: (bytecode_ptr, bytecode_len) -> codehash
-    /// This avoids re-computing metadata_hash for the same bytecode in a single tx
-    /// The bytecode pointer is stable within a single interpreter execution
-    pub bytecode_ptr_cache: FxHashMap<(usize, usize), B256>,
     /// Map from metadata hash to compile-time codehash (shared, built at startup)
     pub metadata_to_codehash: std::sync::Arc<parking_lot::RwLock<MetadataToCodehash>>,
     /// Cheatcode state
@@ -573,6 +615,8 @@ pub struct CombinedInspector {
     /// Full mode: per (code id, depth), a bitset of the pcs already pushed to
     /// `touched` this transaction, so a loop records each pc once.
     seen: Vec<Vec<u64>>,
+    /// How many of `seen` this transaction uses; the rest are zeroed spares.
+    seen_used: usize,
     seen_ids: FxHashMap<(u32, u32), u32>,
     /// Full mode: the transaction's last stepped `(code id, pc)`, which gets
     /// the result bit. `touched` holds each pc once, so its last entry isn't it.
@@ -580,7 +624,7 @@ pub struct CombinedInspector {
     /// Stack of codehashes for nested CREATE contexts
     /// When CREATE is called, we compute and push the init code's codehash
     /// This ensures we track the correct codehash during constructor execution
-    pub create_codehash_stack: Vec<B256>,
+    pub create_codehash_stack: Vec<u32>,
 }
 
 impl Default for CombinedInspector {
@@ -593,13 +637,10 @@ impl CombinedInspector {
     pub fn new() -> Self {
         Self {
             touched: Vec::with_capacity(TOUCHED_INITIAL_CAPACITY),
-            codes: Vec::new(),
-            code_ids: FxHashMap::default(),
+            contracts: ContractTable::default(),
             call_depth: 0, // Start at 0, incremented on first call
             nested_panic_1: false,
             nested_invalid_fe: false,
-            codehash_cache: FxHashMap::default(),
-            bytecode_ptr_cache: FxHashMap::default(),
             metadata_to_codehash: std::sync::Arc::new(parking_lot::RwLock::new(FxHashMap::default())),
             cheatcode: CheatcodeInspector::new(),
             created_addresses: Vec::new(),
@@ -608,6 +649,7 @@ impl CombinedInspector {
             frame_codes: Vec::new(),
             frame_seen: Vec::new(),
             seen: Vec::new(),
+            seen_used: 0,
             seen_ids: FxHashMap::default(),
             last_touch: None,
             create_codehash_stack: Vec::new(),
@@ -620,13 +662,10 @@ impl CombinedInspector {
     ) -> Self {
         Self {
             touched: Vec::with_capacity(TOUCHED_INITIAL_CAPACITY),
-            codes: Vec::new(),
-            code_ids: FxHashMap::default(),
+            contracts: ContractTable::default(),
             call_depth: 0,
             nested_panic_1: false,
             nested_invalid_fe: false,
-            codehash_cache: FxHashMap::default(),
-            bytecode_ptr_cache: FxHashMap::default(),
             metadata_to_codehash,
             cheatcode: CheatcodeInspector::new(),
             created_addresses: Vec::new(),
@@ -635,9 +674,27 @@ impl CombinedInspector {
             frame_codes: Vec::new(),
             frame_seen: Vec::new(),
             seen: Vec::new(),
+            seen_used: 0,
             seen_ids: FxHashMap::default(),
             last_touch: None,
             create_codehash_stack: Vec::new(),
+        }
+    }
+
+    /// Readies a reused inspector for the next transaction: clears per-tx
+    /// state and keeps buffer capacity and the contract table, which is reset
+    /// only if `metadata_to_codehash` is a different map.
+    pub fn begin_tx(
+        &mut self,
+        metadata_to_codehash: &std::sync::Arc<parking_lot::RwLock<MetadataToCodehash>>,
+        mode: CoverageMode,
+    ) {
+        self.reset_for_new_tx();
+        self.cheatcode = CheatcodeInspector::new();
+        self.coverage_mode = mode;
+        if !std::sync::Arc::ptr_eq(&self.metadata_to_codehash, metadata_to_codehash) {
+            self.metadata_to_codehash = metadata_to_codehash.clone();
+            self.contracts = ContractTable::default();
         }
     }
 
@@ -696,12 +753,14 @@ impl CombinedInspector {
     #[inline]
     pub fn reset_for_new_tx(&mut self) {
         self.touched.clear();
-        self.codes.clear();
-        self.code_ids.clear();
-        self.seen.clear();
+        // Keep the bitsets' allocations for the next transaction.
+        for bits in &mut self.seen[..self.seen_used] {
+            bits.fill(0);
+        }
+        self.seen_used = 0;
         self.seen_ids.clear();
+        self.edge_frames.clear();
         self.last_touch = None;
-        self.bytecode_ptr_cache.clear();
         self.created_addresses.clear();
         self.call_depth = 0;
         self.create_codehash_stack.clear();
@@ -711,64 +770,19 @@ impl CombinedInspector {
 }
 
 impl CombinedInspector {
-    /// The coverage key of the running frame's code. `None` for a frame with
+    /// The contract id of the running frame's code. `None` for a frame with
     /// no address, which records nothing.
-    fn frame_codehash(&mut self, interp: &Interpreter<'_, '_, BaseEvmTypes>) -> Option<B256> {
-        // If we're in a CREATE context, use the pre-computed codehash from the stack
-        // CRITICAL: During CREATE, the address and deployed bytecode aren't available yet,
-        // so we use the codehash computed in create() from the init_code
-        if let Some(&create_codehash) = self.create_codehash_stack.last() {
-            return Some(create_codehash);
+    fn frame_code(&mut self, interp: &Interpreter<'_, '_, BaseEvmTypes>) -> Option<u32> {
+        // Inside a CREATE, every frame is credited to the init code.
+        if let Some(&create_code) = self.create_codehash_stack.last() {
+            return Some(create_code);
         }
-
-        let contract_addr = interp.message().destination;
-        if contract_addr.is_zero() {
-            return None; // Skip if no valid address
+        if interp.message().destination.is_zero() {
+            return None;
         }
-
-        // FAST PATH: Use bytecode pointer + length as cache key
-        // This avoids expensive metadata hash computation on every step
-        // The bytecode slice pointer is stable within a single interpreter context
-        let bytecode = interp.original_bytecode_slice();
-        let ptr_key = (bytecode.as_ptr() as usize, bytecode.len());
-        if let Some(&cached) = self.bytecode_ptr_cache.get(&ptr_key) {
-            return Some(cached);
-        }
-
-        // Slow path: resolve codehash from bytecode
-        // Use unified resolve_codehash which handles EIP-1167 proxies and standard contracts
-        let codehash = {
-            let map = self.metadata_to_codehash.read();
-            resolve_codehash(&map, bytecode)
-        }
-        .unwrap_or_else(|| {
-            // Final fallback: use bytecode length as pseudo-codehash
-            // This groups contracts by size, preventing explosion from proxies
-            tracing::trace!(
-                "Unknown contract (final fallback): bytecode_len={}, addr={:?}",
-                bytecode.len(), contract_addr
-            );
-            let mut len_bytes = [0u8; 32];
-            len_bytes[24..32].copy_from_slice(&(bytecode.len() as u64).to_be_bytes());
-            B256::from(len_bytes)
-        });
-
-        // Cache by bytecode metadata hash for reuse
-        let metadata_hash = compute_metadata_hash(bytecode);
-        self.codehash_cache.insert(metadata_hash, codehash);
-
-        // Cache by pointer for fast lookup on subsequent steps
-        self.bytecode_ptr_cache.insert(ptr_key, codehash);
-        Some(codehash)
-    }
-
-    /// The id of `codehash` in `codes`, added on first use.
-    fn code_id(&mut self, codehash: B256) -> u32 {
-        let codes = &mut self.codes;
-        *self.code_ids.entry(codehash).or_insert_with(|| {
-            codes.push(codehash);
-            (codes.len() - 1) as u32
-        })
+        // evm2 seeds the code's hash from the account it was loaded from.
+        let code_hash = interp.original_bytecode_hash();
+        Some(self.contracts.id(code_hash, interp.original_bytecode_slice(), &self.metadata_to_codehash))
     }
 
     /// The running frame's code id, as resolved in `initialize_interp`.
@@ -826,15 +840,18 @@ impl Inspector<BaseEvmTypes> for CombinedInspector {
         if self.frame_codes.len() <= depth {
             self.frame_codes.resize(depth + 1, None);
         }
-        let code = self.frame_codehash(interp).map(|codehash| self.code_id(codehash));
+        let code = self.frame_code(interp);
         self.frame_codes[depth] = code;
 
         // FULL MODE: pick this frame's pc bitset, sized to cover its code.
         if let (CoverageMode::Full, Some(code)) = (self.coverage_mode, code) {
-            let next = self.seen.len() as u32;
+            let next = self.seen_used as u32;
             let set = *self.seen_ids.entry((code, depth as u32)).or_insert(next);
             if set == next {
-                self.seen.push(Vec::new());
+                if self.seen.len() == self.seen_used {
+                    self.seen.push(Vec::new());
+                }
+                self.seen_used += 1;
             }
             // An executed pc is at most the code length (the implicit STOP).
             let words = (interp.original_bytecode_slice().len() >> 6) + 1;
@@ -970,7 +987,7 @@ impl Inspector<BaseEvmTypes> for CombinedInspector {
                     let marker = edge::marker(frame.last_pc, xor);
                     let code = match frame.code {
                         Some(code) => code,
-                        None => self.code_id(B256::ZERO),
+                        None => self.contracts.zero_id(),
                     };
                     self.touched.push(Touch { code, key: marker, depth: 0 });
                 }
@@ -1010,37 +1027,14 @@ impl Inspector<BaseEvmTypes> for CombinedInspector {
         // Increment depth for consistency, though CREATE implies a new context
         self.call_depth += 1;
 
-        // Compute the codehash for this CREATE's init code
-        // This is pushed onto a stack so we know which codehash to use during constructor execution
-        // CRITICAL: During CREATE, the address and deployed bytecode aren't known yet,
-        // so we must pre-compute the codehash from the init_code passed to CREATE
-        let init_code = message.code.original_byte_slice();
-        let init_code_len = init_code.len();
-        let codehash = {
-            let map = self.metadata_to_codehash.read();
-            // Use unified resolve_codehash which handles EIP-1167 proxies and standard contracts
-            resolve_codehash(&map, init_code)
-        }
-        .unwrap_or_else(|| {
-            // Final fallback: use init code LENGTH as pseudo-codehash
-            // This groups contracts by size, preventing explosion from different constructor args
-            tracing::debug!(
-                "CombinedInspector::create fallback: init_code_len={}",
-                init_code_len
-            );
-            let mut len_bytes = [0u8; 32];
-            len_bytes[24..32].copy_from_slice(&(init_code_len as u64).to_be_bytes());
-            B256::from(len_bytes)
-        });
-
-        tracing::debug!(
-            "CombinedInspector::create: depth={}, init_code_len={}, codehash={:?}",
-            self.call_depth,
-            init_code_len,
-            codehash
+        // Frames inside this CREATE are credited to its init code.
+        let init_code = &message.code;
+        let code = self.contracts.id(
+            init_code.hash_slow(),
+            init_code.original_byte_slice(),
+            &self.metadata_to_codehash,
         );
-
-        self.create_codehash_stack.push(codehash);
+        self.create_codehash_stack.push(code);
 
         // Delegate to cheatcode inspector for prank handling on CREATE
         self.cheatcode.create(interp, message)
