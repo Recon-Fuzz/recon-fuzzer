@@ -19,7 +19,20 @@ authors = ["Recon-Fuzzer Contributors"]
 
 [workspace.dependencies]
 # EVM
-evm2 = { version = "1.0.0", features = ["c-kzg", "serde"] }
+# evm2's defaults minus `gmp` and `bn254-mcl`, which build GMP and mcl from
+# source; modexp and bn254 use evm2's Rust code instead, as in Foundry.
+evm2 = { version = "1.0.0", default-features = false, features = [
+    "std",
+    "map-foldhash",
+    "parse",
+    "asm-keccak",
+    "secp256k1",
+    "blst",
+    "portable",
+    "p256-aws-lc-rs",
+    "c-kzg",
+    "serde",
+] }
 evm2-inspectors = "1.0.0"
 
 # Ethereum primitives
