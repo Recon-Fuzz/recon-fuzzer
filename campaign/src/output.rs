@@ -447,7 +447,7 @@ pub fn build_trace_decoder(
 }
 
 /// Print traces for a transaction sequence (Foundry-style output)
-/// Uses revm-inspectors TracingInspector for detailed call traces with storage diffs
+/// Uses evm2-inspectors TracingInspector for detailed call traces with storage diffs
 ///
 /// If `main_contract` is provided, sets up the generate_calls context for reentrancy
 /// trace replay. Note: reentrancy calls during replay may differ from the original
@@ -619,8 +619,8 @@ pub fn write_traces(
             }
         }
 
-        // Execute with revm-inspectors TracingInspector
-        match vm.exec_tx_with_revm_tracing(tx) {
+        // Execute with evm2-inspectors TracingInspector
+        match vm.exec_tx_with_tracing(tx) {
             Ok((result, mut traces, storage_changes, _storage_reads, output_bytes, logs, _pcs)) => {
                 // Extract vm.label() calls from traces and add to decoder + vm state
                 let extracted_labels = evm::tracing::extract_labels_from_traces(&traces);
@@ -663,7 +663,7 @@ pub fn write_traces(
                 let trace_output = evm::tracing::format_traces_decoded_with_state(
                     &mut traces,
                     &mut decoder,
-                    &mut vm.db,
+                    &vm.db,
                     true,
                 );
                 if !trace_output.is_empty() {
@@ -689,7 +689,7 @@ pub fn write_traces(
                     writeln!(out, "    Storage Changes:")?;
                     for (addr, slot, old_val, new_val) in storage_changes.iter().take(10) {
                         // Resolve address - may have been populated from state during trace formatting
-                        let addr_label = decoder.resolve_address_with_state(addr, &mut vm.db);
+                        let addr_label = decoder.resolve_address_with_state(addr, &vm.db);
                         let old_str = format_u256(*old_val);
                         let new_str = format_u256(*new_val);
                         // Format slot - show decimal for small slots, hex for large
@@ -945,7 +945,7 @@ fn format_dyn_sol_value(value: &alloy_dyn_abi::DynSolValue) -> String {
 }
 
 /// Format a log/event for display with decoded event name and values
-pub fn format_log_event(log: &revm::primitives::Log, contracts: &[CompiledContract]) -> String {
+pub fn format_log_event(log: &alloy_primitives::Log, contracts: &[CompiledContract]) -> String {
     use alloy_primitives::keccak256;
 
     // Get topic0 (event signature hash)
@@ -1022,7 +1022,7 @@ fn decode_log_string_event(data: &[u8]) -> Option<String> {
 }
 
 /// Decode an event log using its ABI definition
-fn decode_event(log: &revm::primitives::Log, event: &alloy_json_abi::Event) -> String {
+fn decode_event(log: &alloy_primitives::Log, event: &alloy_json_abi::Event) -> String {
     let mut values = Vec::new();
 
     // Decode indexed parameters from topics (skip topic0 which is the signature)
@@ -1133,7 +1133,7 @@ pub fn print_deployment_traces(
 
     // Format traces with decoded addresses and functions
     let trace_output =
-        evm::tracing::format_traces_decoded_with_state(traces, &mut decoder, &mut vm.db, true);
+        evm::tracing::format_traces_decoded_with_state(traces, &mut decoder, &vm.db, true);
 
     if !trace_output.is_empty() {
         for line in trace_output.lines() {
@@ -1161,7 +1161,7 @@ pub fn print_deployment_traces_minimal(
 
     // Format traces, resolving addresses from VM state
     let trace_output =
-        evm::tracing::format_traces_decoded_with_state(traces, &mut decoder, &mut vm.db, true);
+        evm::tracing::format_traces_decoded_with_state(traces, &mut decoder, &vm.db, true);
 
     if !trace_output.is_empty() {
         for line in trace_output.lines() {

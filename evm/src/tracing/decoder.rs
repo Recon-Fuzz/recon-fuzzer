@@ -1,6 +1,6 @@
-//! Integration with revm-inspectors TracingInspector
+//! Integration with the evm2-inspectors TracingInspector
 //!
-//! This module provides Foundry-style trace output using the revm-inspectors crate.
+//! This module provides Foundry-style trace output using the evm2-inspectors crate.
 //! It wraps TracingInspector to produce call traces with storage diffs, gas usage,
 //! and decoded call data.
 //!
@@ -12,14 +12,16 @@
 use alloy_dyn_abi::{JsonAbiExt, FunctionExt};  // For abi_decode_input and abi_decode_output
 use alloy_primitives::{Address, FixedBytes, U256};
 use alloy_json_abi::Function;
-use revm_inspectors::tracing::{
-    TracingInspector as RevmTracingInspector, TracingInspectorConfig,
-    types::{CallTraceNode, DecodedCallData as RevmDecodedCallData, DecodedCallTrace},
+use evm2_inspectors::tracing::{
+    TracingInspector as TracingInspector, TracingInspectorConfig,
+    types::{CallTraceNode, DecodedCallData as TraceDecodedCallData, DecodedCallTrace},
 };
-use revm_inspectors::ColorChoice;
+use evm2_inspectors::ColorChoice;
+
+use crate::fork::ForkableDb;
 use std::collections::HashMap;
 
-pub use revm_inspectors::tracing::{
+pub use evm2_inspectors::tracing::{
     CallTraceArena, TraceWriter, TraceWriterConfig,
 };
 
@@ -549,18 +551,14 @@ impl TraceDecoder {
 
     /// Resolve an address by looking up its bytecode in VM state
     /// Uses CBOR hash, selector hash, and partial codehash in order of accuracy
-    pub fn resolve_address_with_state<DB: revm::Database>(
-        &mut self,
-        addr: &Address,
-        db: &mut DB,
-    ) -> String {
+    pub fn resolve_address_with_state(&mut self, addr: &Address, db: &ForkableDb) -> String {
         // First check if we already have a label
         if let Some(label) = self.labels.get(addr) {
             return label.clone();
         }
 
         // Try to look up bytecode from state and compute hashes
-        if let Ok(Some(account)) = db.basic(*addr) {
+        if let Some(account) = db.account(*addr) {
             if let Some(code) = &account.code {
                 let bytecode = code.original_bytes();
                 if !bytecode.is_empty() {
@@ -598,7 +596,7 @@ impl TraceDecoder {
     /// 1. CBOR metadata hash (most accurate)
     /// 2. Selector hash (handles immutables)
     /// 3. Partial codehash (handles linked libraries)
-    pub fn populate_labels_from_state<DB: revm::Database>(&mut self, traces: &CallTraceArena, db: &mut DB) {
+    pub fn populate_labels_from_state(&mut self, traces: &CallTraceArena, db: &ForkableDb) {
         for node in traces.nodes() {
             let addr = node.trace.address;
             // Skip if already labeled
@@ -607,7 +605,7 @@ impl TraceDecoder {
             }
 
             // Try to resolve by bytecode hashes
-            if let Ok(Some(account)) = db.basic(addr) {
+            if let Some(account) = db.account(addr) {
                 if let Some(code) = &account.code {
                     let bytecode = code.original_bytes();
                     if !bytecode.is_empty() {
@@ -961,7 +959,7 @@ impl TraceDecoder {
             (None, None)
         } else {
             let decoded = self.decode_calldata(&trace.data);
-            let call_data = Some(RevmDecodedCallData {
+            let call_data = Some(TraceDecodedCallData {
                 signature: decoded.signature.clone(),
                 args: decoded.args,
             });
@@ -995,8 +993,8 @@ impl TraceDecoder {
     }
 
     /// Decode a log/event using known event signatures
-    fn decode_log(&self, log: &revm::primitives::LogData) -> Option<revm_inspectors::tracing::types::DecodedCallLog> {
-        use revm_inspectors::tracing::types::DecodedCallLog as RevmDecodedCallLog;
+    fn decode_log(&self, log: &alloy_primitives::LogData) -> Option<evm2_inspectors::tracing::types::DecodedCallLog> {
+        use evm2_inspectors::tracing::types::DecodedCallLog as TraceDecodedCallLog;
 
         // Need at least topic0 (event signature)
         let topics = log.topics();
@@ -1014,7 +1012,7 @@ impl TraceDecoder {
                     return Some(decoded);
                 }
                 // Fallback: just use event name without decoded params
-                return Some(RevmDecodedCallLog {
+                return Some(TraceDecodedCallLog {
                     name: Some(event.name.clone()),
                     params: None,
                 });
@@ -1025,7 +1023,7 @@ impl TraceDecoder {
         if let Some(sig) = self.fourbyte_events.get(&topic0) {
             // Extract just the name from "EventName(type1,type2)"
             let name = sig.split('(').next().unwrap_or(sig).to_string();
-            return Some(RevmDecodedCallLog {
+            return Some(TraceDecodedCallLog {
                 name: Some(name),
                 params: None,
             });
@@ -1035,8 +1033,8 @@ impl TraceDecoder {
     }
 
     /// Decode an event's parameters
-    fn decode_event(&self, event: &alloy_json_abi::Event, log: &revm::primitives::LogData) -> Option<revm_inspectors::tracing::types::DecodedCallLog> {
-        use revm_inspectors::tracing::types::DecodedCallLog as RevmDecodedCallLog;
+    fn decode_event(&self, event: &alloy_json_abi::Event, log: &alloy_primitives::LogData) -> Option<evm2_inspectors::tracing::types::DecodedCallLog> {
+        use evm2_inspectors::tracing::types::DecodedCallLog as TraceDecodedCallLog;
         use alloy_dyn_abi::EventExt;
 
         // Try to decode using alloy
@@ -1054,7 +1052,7 @@ impl TraceDecoder {
                     })
                     .collect();
 
-                Some(RevmDecodedCallLog {
+                Some(TraceDecodedCallLog {
                     name: Some(event.name.clone()),
                     params: Some(params),
                 })
@@ -1275,7 +1273,7 @@ impl TraceConfig {
         }
     }
 
-    /// Convert to revm-inspectors TracingInspectorConfig
+    /// Convert to an evm2-inspectors TracingInspectorConfig
     pub fn to_inspector_config(&self) -> TracingInspectorConfig {
         let mut config = TracingInspectorConfig::default_parity();
 
@@ -1296,8 +1294,8 @@ impl TraceConfig {
 }
 
 /// Create a new TracingInspector with the given configuration
-pub fn create_tracing_inspector(config: &TraceConfig) -> RevmTracingInspector {
-    RevmTracingInspector::new(config.to_inspector_config())
+pub fn create_tracing_inspector(config: &TraceConfig) -> TracingInspector {
+    TracingInspector::new(config.to_inspector_config())
 }
 
 /// Format traces to a string using TraceWriter
@@ -1337,10 +1335,10 @@ pub fn format_traces_decoded(traces: &mut CallTraceArena, decoder: &TraceDecoder
 
 /// Format traces with decoded addresses, resolving unknown addresses by codehash from state
 /// This is the preferred method as it automatically resolves contracts deployed during setUp
-pub fn format_traces_decoded_with_state<DB: revm::Database>(
+pub fn format_traces_decoded_with_state(
     traces: &mut CallTraceArena,
     decoder: &mut TraceDecoder,
-    db: &mut DB,
+    db: &ForkableDb,
     with_storage: bool,
 ) -> String {
     // First, try to resolve addresses from CREATE traces in the trace itself
@@ -1365,26 +1363,6 @@ pub fn format_traces_decoded_with_state<DB: revm::Database>(
     }
 
     String::from_utf8_lossy(&output).to_string()
-}
-
-/// Extract storage changes from execution result state
-/// Returns: Vec<(address, slot, old_value, new_value)>
-pub fn extract_storage_changes<'a>(
-    state: impl Iterator<Item = (&'a Address, &'a revm::state::Account)>,
-) -> Vec<(Address, U256, U256, U256)> {
-    let mut changes = Vec::new();
-
-    for (addr, account) in state {
-        for (slot, value) in &account.storage {
-            let old = value.original_value();
-            let new = value.present_value();
-            if old != new {
-                changes.push((*addr, *slot, old, new));
-            }
-        }
-    }
-
-    changes
 }
 
 /// Extract created contract addresses from traces (for contracts deployed in setUp)

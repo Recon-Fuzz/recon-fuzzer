@@ -4,46 +4,67 @@
 
 use alloy_dyn_abi::DynSolValue;
 use alloy_primitives::Bytes;
-use revm::context_interface::result::{ExecutionResult, HaltReason, Output};
+use evm2::{evm::TxResult as Evm2TxResult, interpreter::InstrStop};
 
-use crate::types::TxResult;
+use crate::types::{ExecOutcome, ExecStatus, HaltKind, TxResult};
 
 use super::ExecError;
 
-/// Classify REVM execution result into our TxResult
-pub fn classify_execution_result(result: &ExecutionResult) -> TxResult {
-    match result {
-        ExecutionResult::Success { output, .. } => match output {
-            Output::Call(data) => {
-                if data.len() >= 32 {
-                    let last_byte = data[31];
-                    if last_byte == 1 {
-                        TxResult::ReturnTrue
-                    } else if last_byte == 0 {
-                        TxResult::ReturnFalse
-                    } else {
-                        TxResult::Stop
-                    }
+/// Convert evm2's result into recon's [`ExecOutcome`].
+pub fn outcome_from_evm2(result: Evm2TxResult) -> ExecOutcome {
+    let gas_used = result.total_gas_spent;
+    let stop = result.stop;
+    if stop.is_success() {
+        let status = match result.created_address {
+            Some(addr) => ExecStatus::Created(Some(addr)),
+            None => ExecStatus::Returned,
+        };
+        return ExecOutcome { status, output: result.output, logs: result.logs, gas_used };
+    }
+    let (status, output) = if stop.is_frame_revert() {
+        (ExecStatus::Reverted, result.output)
+    } else {
+        let kind = if stop.is_out_of_gas() {
+            HaltKind::OutOfGas
+        } else if matches!(stop, InstrStop::OpcodeNotFound | InstrStop::InvalidFEOpcode) {
+            HaltKind::InvalidOpcode
+        } else {
+            HaltKind::Other
+        };
+        (ExecStatus::Halted(kind), Bytes::new())
+    };
+    ExecOutcome { status, output, logs: Vec::new(), gas_used }
+}
+
+/// Classify an execution outcome into our TxResult
+pub fn classify_execution_result(outcome: &ExecOutcome) -> TxResult {
+    match outcome.status {
+        ExecStatus::Returned => {
+            let data = &outcome.output;
+            if data.len() >= 32 {
+                let last_byte = data[31];
+                if last_byte == 1 {
+                    TxResult::ReturnTrue
+                } else if last_byte == 0 {
+                    TxResult::ReturnFalse
                 } else {
                     TxResult::Stop
                 }
+            } else {
+                TxResult::Stop
             }
-            Output::Create(_, addr) => {
-                if addr.is_some() {
-                    TxResult::Stop
-                } else {
-                    TxResult::ErrorRevert
-                }
+        }
+        ExecStatus::Created(addr) => {
+            if addr.is_some() {
+                TxResult::Stop
+            } else {
+                TxResult::ErrorRevert
             }
-        },
-        ExecutionResult::Revert { .. } => TxResult::ErrorRevert,
-        ExecutionResult::Halt { reason, .. } => match reason {
-            HaltReason::OutOfGas(_) => TxResult::ErrorOutOfGas,
-            HaltReason::OpcodeNotFound | HaltReason::InvalidFEOpcode => {
-                TxResult::ErrorAssertionFailed
-            }
-            _ => TxResult::ErrorRevert,
-        },
+        }
+        ExecStatus::Reverted => TxResult::ErrorRevert,
+        ExecStatus::Halted(HaltKind::OutOfGas) => TxResult::ErrorOutOfGas,
+        ExecStatus::Halted(HaltKind::InvalidOpcode) => TxResult::ErrorAssertionFailed,
+        ExecStatus::Halted(HaltKind::Other) => TxResult::ErrorRevert,
     }
 }
 

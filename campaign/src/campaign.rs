@@ -216,7 +216,9 @@ pub fn run_campaign(
             // Capture seed_file path before cfg moves
             let seed_file = cfg.campaign_conf.seed_file.clone();
 
-            let handle = s.spawn(move || {
+            let handle = thread::Builder::new()
+                .stack_size(evm::exec::EVM_THREAD_STACK_SIZE)
+                .spawn_scoped(s, move || {
                 tracing::debug!("Worker {} spawned", worker_id);
                 // Create worker-local env-like context
                 let worker_env = WorkerEnv {
@@ -372,7 +374,8 @@ pub fn run_campaign(
                 );
 
                 (worker_id, worker, result)
-            });
+            })
+            .expect("failed to spawn worker thread");
 
             handles.push(handle);
         }
@@ -474,7 +477,9 @@ pub fn run_shrink_campaign(
             let setup_dict_signed = setup_dict_signed.clone();
             let setup_dict_tuples = setup_dict_tuples.clone();
 
-            let handle = s.spawn(move || {
+            let handle = thread::Builder::new()
+                .stack_size(evm::exec::EVM_THREAD_STACK_SIZE)
+                .spawn_scoped(s, move || {
                 let worker_env = WorkerEnv {
                     cfg,
                     test_refs,
@@ -511,7 +516,8 @@ pub fn run_shrink_campaign(
                 let result = run_shrink_worker(&worker_env, &vm, &worker, &mut rng, &force_stop);
 
                 (worker_id, result)
-            });
+            })
+            .expect("failed to spawn worker thread");
 
             handles.push(handle);
         }

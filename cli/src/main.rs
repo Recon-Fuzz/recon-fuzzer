@@ -4,6 +4,11 @@
 
 mod hot_reload;
 
+// mimalloc over the system allocator: +10% calls/s with 8 workers on the
+// Liquity harness, and it builds on every release target, Windows included.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use anyhow::{Context, Result};
 use campaign::campaign::run_campaign;
 use campaign::config::Env;
@@ -552,9 +557,15 @@ fn main() -> Result<()> {
     // Parse CLI arguments
     let cli = Cli::parse();
 
-    match cli.command {
-        Commands::Fuzz(args) => run_fuzz(args),
-    }
+    // Setup and the final trace replays run the EVM on this thread, and evm2
+    // uses the native stack for each call frame.
+    std::thread::Builder::new()
+        .stack_size(evm::exec::EVM_THREAD_STACK_SIZE)
+        .spawn(move || match cli.command {
+            Commands::Fuzz(args) => run_fuzz(args),
+        })?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 /// Run fuzz testing (main fuzzer logic)
@@ -1409,7 +1420,7 @@ fn run_fuzz(args: FuzzArgs) -> Result<()> {
             let setup_tx = evm::types::Tx::call("setUp", vec![], deployer, deployed_addr, (0, 0));
 
             // Run setUp with tracing to capture created contracts
-            match vm.exec_tx_with_revm_tracing(&setup_tx) {
+            match vm.exec_tx_with_tracing(&setup_tx) {
                 Ok((_result, traces, _storage_changes, _storage_reads, _output, _logs, pcs)) => {
                     // Merge setUp coverage into BOTH init and runtime coverage maps.
                     // setUp typically only CALLs already-deployed contracts, so PCs carry
@@ -1449,14 +1460,9 @@ fn run_fuzz(args: FuzzArgs) -> Result<()> {
                     let created_addrs = evm::tracing::extract_created_contracts(&traces);
                     for (idx, addr) in created_addrs.iter().enumerate() {
                         // Try to identify contract by matching codehash
-                        let label = if let Some(account) = vm.db.get_cached_account(addr) {
+                        let label = if let Some(account) = vm.db.account(*addr) {
                             let codehash = alloy_primitives::keccak256(
-                                &account
-                                    .info
-                                    .code
-                                    .clone()
-                                    .unwrap_or_default()
-                                    .original_bytes(),
+                                account.code.unwrap_or_default().original_bytes(),
                             );
                             env.contracts
                                 .iter()
@@ -1521,7 +1527,7 @@ fn run_fuzz(args: FuzzArgs) -> Result<()> {
                 let label = vm.labels.get(addr).cloned().unwrap_or_else(|| {
                     // Use TraceDecoder's resolution logic with the VM's database
                     // This uses CBOR hash, selector hash, and partial codehash (same as campaign)
-                    trace_decoder.resolve_address_with_state(addr, &mut vm.db)
+                    trace_decoder.resolve_address_with_state(addr, &vm.db)
                 });
                 deployed_addresses.push((*addr, label));
             }
@@ -1587,6 +1593,10 @@ fn run_fuzz(args: FuzzArgs) -> Result<()> {
             );
             return Ok(());
         }
+
+        // Setup is done: move its state into the base every clone shares, so
+        // starting a sequence copies only what that sequence changes.
+        vm.db.freeze();
 
         // Handle shrink-only mode: load reproducers, match to tests, shrink
         if args.shrink {

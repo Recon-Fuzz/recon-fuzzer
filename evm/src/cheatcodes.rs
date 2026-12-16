@@ -3,16 +3,14 @@
 //! Implements common cheatcodes from foundry/HEVM for testing
 //! Cheatcode address: 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D
 
-use alloy_primitives::{Address, Bytes, B256, U256};
+use alloy_primitives::{Address, Bytes, U256};
 use alloy_sol_types::{sol, SolCall};
-use revm::{
-    context_interface::ContextTr,
-    interpreter::{CallInputs, CallOutcome, CallValue, Gas, InstructionResult, Interpreter, InterpreterResult},
-    interpreter::interpreter_types::{InterpreterTypes, Jumps, StackTr, LegacyBytecode},
-    Inspector,
+use evm2::{
+    bytecode::Bytecode,
+    evm::StateCheckpoint,
+    interpreter::{GasTracker, InstrStop, Interpreter, Message, MessageKind, MessageResult},
+    BaseEvmTypes, Inspector, InspectorConfig, OpcodeSet,
 };
-use revm::context_interface::journaled_state::account::JournaledAccountTr;
-use revm::context_interface::journaled_state::JournalCheckpoint;
 use std::collections::HashMap;
 use std::sync::Arc;
 use crate::storage_layout::{StorageLayout, StorageEntry, StorageType, extract_packed};
@@ -117,12 +115,6 @@ pub struct CheatcodeState {
     pub prank_depth: usize,
     /// Current call depth (incremented on call, decremented on return)
     pub call_depth: usize,
-    /// Addresses to deal (set balance)
-    pub deals: HashMap<Address, U256>,
-    /// Storage slots to set
-    pub stores: Vec<(Address, B256, B256)>,
-    /// Code to etch at addresses
-    pub etches: HashMap<Address, Bytes>,
     /// Warp timestamp
     pub warp_timestamp: Option<U256>,
     /// Roll block number
@@ -142,12 +134,13 @@ pub struct CheatcodeState {
 
 /// A value transfer the prank machinery performed from the REAL caller before a
 /// pranked value call, awaiting the call outcome to commit or revert.
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Clone)]
 struct PrankValueTransfer {
-    checkpoint: JournalCheckpoint,
+    checkpoint: StateCheckpoint,
     caller: Address,
     target: Address,
     value: U256,
+    depth: u16,
 }
 
 impl CheatcodeState {
@@ -197,7 +190,7 @@ impl CheatcodeState {
     }
 }
 
-/// Cheatcode Inspector for REVM
+/// Cheatcode inspector
 #[derive(Debug, Default, Clone)]
 pub struct CheatcodeInspector {
     pub state: CheatcodeState,
@@ -249,24 +242,20 @@ impl CheatcodeInspector {
 
     /// Apply prank semantics to a call — including value-bearing calls.
     ///
-    /// Selection is unchanged from the non-value path: a single-use prank is
-    /// consumed+applied; a persistent prank applies only to direct calls from the
-    /// prank origin. The new behavior is the VALUE path: REVM ties the value payer
-    /// to `caller`, so to keep Foundry semantics (sender spoofed, value paid by the
-    /// REAL caller) we move the ETH from the real caller ourselves and hand the
-    /// pranked frame the same amount as an APPARENT value (so REVM does not charge
-    /// it again to the spoofed, possibly-unloaded caller). The manual transfer is
-    /// committed/reverted in `finish_prank_value_transfer` per the call outcome.
+    /// A single-use prank is consumed+applied; a persistent prank applies only
+    /// to direct calls from the prank origin. evm2 moves a call's value from
+    /// `message.caller` after this hook, so to keep Foundry semantics (sender
+    /// spoofed, value paid by the REAL caller) the real caller first pays the
+    /// pranked address the same amount. That transfer is kept or rolled back in
+    /// `finish_prank_value_transfer` per the call outcome.
     ///
-    /// Returns `Some(outcome)` only to short-circuit a failed value transfer.
-    pub fn apply_prank_to_call<CTX: ContextTr>(
+    /// Returns `Some(result)` only to short-circuit a failed value transfer.
+    pub fn apply_prank_to_call(
         &mut self,
-        context: &mut CTX,
-        inputs: &mut CallInputs,
-    ) -> Option<CallOutcome> {
-        use revm::context_interface::JournalTr;
-
-        let real_caller = inputs.caller;
+        interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+        message: &mut Message,
+    ) -> Option<MessageResult> {
+        let real_caller = message.caller;
         let prank_caller = if let Some(prank_addr) = self.state.prank_caller.take() {
             Some(prank_addr)
         } else if let Some(prank_addr) = self.state.start_prank_caller {
@@ -276,62 +265,63 @@ impl CheatcodeInspector {
         }?;
 
         // Only the value path needs the transfer machinery; zero-value pranked
-        // calls fall through to a plain caller spoof (hot-path identical to before).
-        if let Some(value) = inputs.transfer_value().filter(|v| *v > U256::ZERO) {
-            let checkpoint = context.journal_mut().checkpoint();
-            match context.journal_mut().transfer(real_caller, inputs.target_address, value) {
-                Ok(None) => {
-                    inputs.value = CallValue::Apparent(value);
+        // calls are a plain caller spoof.
+        if message.kind == MessageKind::Call && !message.value.is_zero() {
+            let value = message.value;
+            let features = interp.version().features;
+            let state = interp.host().state_mut();
+            let checkpoint = state.checkpoint();
+            match state.transfer(&real_caller, &prank_caller, &value) {
+                Ok(true) => {
                     self.state.prank_value_transfers.push(PrankValueTransfer {
                         checkpoint,
                         caller: prank_caller,
-                        target: inputs.target_address,
+                        target: message.destination,
                         value,
+                        depth: message.depth,
                     });
                 }
-                Ok(Some(err)) => {
-                    // Transfer rejected (e.g. insufficient balance) — unwind + fail the call.
-                    context.journal_mut().checkpoint_revert(checkpoint);
-                    return Some(call_error(err.into(), inputs));
+                Ok(false) => {
+                    // Insufficient balance — unwind + fail the call.
+                    state.rollback(checkpoint, features);
+                    return Some(call_error(InstrStop::OutOfFunds, message));
                 }
                 Err(_) => {
-                    context.journal_mut().checkpoint_revert(checkpoint);
-                    return Some(call_error(InstructionResult::FatalExternalError, inputs));
+                    state.rollback(checkpoint, features);
+                    return Some(call_error(InstrStop::FatalExternalError, message));
                 }
             }
         }
 
-        inputs.caller = prank_caller;
+        message.caller = prank_caller;
         None
     }
 
-    /// Resolve the pending pranked value transfer for a finishing call: commit it
-    /// if the call succeeded, revert it (unwinding the manual transfer) if it
-    /// failed. A no-op when nothing is pending — the common case.
-    pub(crate) fn finish_prank_value_transfer<CTX: ContextTr>(
+    /// Resolve the pending pranked value transfer for a finishing call: keep
+    /// it if the call succeeded, roll it back if it failed. A no-op when
+    /// nothing is pending — the common case.
+    pub(crate) fn finish_prank_value_transfer(
         &mut self,
-        context: &mut CTX,
-        inputs: &CallInputs,
-        outcome: &CallOutcome,
+        interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+        message: &Message,
+        result: &MessageResult,
     ) {
-        use revm::context_interface::JournalTr;
-
-        let Some(pending) = self.state.prank_value_transfers.last().copied() else {
+        let Some(pending) = self.state.prank_value_transfers.last() else {
             return;
         };
         // Match this frame to the pending entry (LIFO: innermost call_end first).
-        if pending.caller != inputs.caller
-            || pending.target != inputs.target_address
-            || inputs.apparent_value() != Some(pending.value)
+        if pending.caller != message.caller
+            || pending.target != message.destination
+            || pending.value != message.value
+            || pending.depth != message.depth
         {
             return;
         }
 
-        self.state.prank_value_transfers.pop();
-        if outcome.result.result.is_ok() {
-            context.journal_mut().checkpoint_commit();
-        } else {
-            context.journal_mut().checkpoint_revert(pending.checkpoint);
+        let pending = self.state.prank_value_transfers.pop().expect("checked above");
+        if !result.stop.is_success() {
+            let features = interp.version().features;
+            interp.host().state_mut().rollback(pending.checkpoint, features);
         }
     }
 
@@ -470,32 +460,24 @@ impl CheatcodeInspector {
     }
 
     /// Resolve a storage path and read the value from the journal.
-    fn resolve_and_read<CTX: ContextTr>(
-        &self, context: &mut CTX, target: Address, path: &str, keys: &[u8],
+    fn resolve_and_read(
+        &self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>, target: Address, path: &str, keys: &[u8],
     ) -> Result<U256, String> {
-        use revm::context_interface::JournalTr;
         let layout = self.storage_layouts.get(&target)
             .ok_or_else(|| format!("no storage layout registered for {:?}", target))?;
         let resolved = layout.resolve(path, keys).map_err(|e| format!("{}", e))?;
-        // Load account into journal first to avoid panics
-        if context.journal_mut().load_account_mut(target).is_err() {
-            return Err(format!("failed to load account {:?}", target));
-        }
-        let slot_revm = revm::primitives::U256::from_be_bytes(resolved.slot.to_be_bytes::<32>());
-        let raw = context.journal_mut().sload(target, slot_revm)
-            .map(|r| U256::from_be_bytes(r.data.to_be_bytes::<32>()))
-            .unwrap_or(U256::ZERO);
+        let raw = read_storage_via_journal(interp, target, resolved.slot);
         Ok(extract_packed(raw, resolved.offset, resolved.size))
     }
 
     /// Resolve a storage path and write a value via the journal.
-    fn resolve_and_write<CTX: ContextTr>(
-        &self, context: &mut CTX, target: Address, path: &str, keys: &[u8], value: U256,
+    fn resolve_and_write(
+        &self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>, target: Address, path: &str, keys: &[u8], value: U256,
     ) -> Result<(), String> {
         let layout = self.storage_layouts.get(&target)
             .ok_or_else(|| format!("no storage layout registered for {:?}", target))?;
         let resolved = layout.resolve(path, keys).map_err(|e| format!("{}", e))?;
-        write_packed_via_journal(context, target, resolved.slot, resolved.offset, resolved.size, value);
+        write_packed_via_journal(interp, target, resolved.slot, resolved.offset, resolved.size, value);
         Ok(())
     }
 
@@ -584,14 +566,6 @@ impl CheatcodeInspector {
             return None;
         }
 
-        // etch(address, bytes)
-        if selector == etchCall::SELECTOR {
-            if let Ok(decoded) = etchCall::abi_decode(input) {
-                self.state.etches.insert(decoded.target, decoded.code);
-                return Some(Bytes::new());
-            }
-        }
-
         // label(address, string)
         if selector == labelCall::SELECTOR {
             if let Ok(decoded) = labelCall::abi_decode(input) {
@@ -628,72 +602,59 @@ impl CheatcodeInspector {
     }
 }
 
-impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CheatcodeInspector {
-    fn step(&mut self, interp: &mut Interpreter<INTR>, _context: &mut CTX) {
-        // Track opcode for step_end() to handle warp/roll overrides
-        let pc = interp.bytecode.pc();
-        let bytecode = interp.bytecode.bytecode_slice();
-        let opcode = if pc < bytecode.len() { bytecode[pc] } else { 0 };
-        self.last_opcode = opcode;
+impl Inspector<BaseEvmTypes> for CheatcodeInspector {
+    fn inspector_config(&self) -> InspectorConfig {
+        // Steps only matter for the warp/roll/chainId overrides. The config is
+        // re-read after each CALL, so steps start right after the cheatcode call.
+        if self.state.has_opcode_cheatcodes {
+            InspectorConfig::new().with_steps(env_opcodes())
+        } else {
+            InspectorConfig::without_steps()
+        }
     }
-    
-    fn step_end(&mut self, interp: &mut Interpreter<INTR>, _context: &mut CTX) {
+
+    fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+        // Track opcode for step_end() to handle warp/roll overrides
+        self.last_opcode = interp.opcode();
+    }
+
+    fn step_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
         if !self.state.has_opcode_cheatcodes {
             self.last_opcode = 0;
             return;
         }
-        // Handle vm.warp() - override TIMESTAMP opcode result
-        // TIMESTAMP (0x42) pushes block.timestamp to stack
-        // If warp is active, replace with our warped value
-        if self.last_opcode == OP_TIMESTAMP {
-            if let Some(warped) = self.state.warp_timestamp {
-                // Pop the original timestamp and push the warped value
-                if interp.stack.pop().is_some() {
-                    let _ = interp.stack.push(warped);
-                    tracing::trace!("Warp: Overrode TIMESTAMP with {:?}", warped);
-                }
-            }
-        }
-        
-        // Handle vm.roll() - override NUMBER opcode result
-        // NUMBER (0x43) pushes block.number to stack
-        // If roll is active, replace with our rolled value
-        if self.last_opcode == OP_NUMBER {
-            if let Some(rolled) = self.state.roll_block {
-                // Pop the original block number and push the rolled value
-                if interp.stack.pop().is_some() {
-                    let _ = interp.stack.push(rolled);
-                    tracing::trace!("Roll: Overrode NUMBER with {:?}", rolled);
-                }
-            }
-        }
-
-        // Handle vm.chainId() — override CHAINID opcode result (EIP-1344).
-        if self.last_opcode == OP_CHAINID {
-            if let Some(new_id) = self.state.chain_id {
-                if interp.stack.pop().is_some() {
-                    let _ = interp.stack.push(new_id);
-                    tracing::trace!("ChainId: Overrode CHAINID with {:?}", new_id);
-                }
+        // TIMESTAMP (0x42), NUMBER (0x43) and CHAINID (0x46) push their value;
+        // replace it with the warped/rolled/overridden one.
+        let replacement = match self.last_opcode {
+            OP_TIMESTAMP => self.state.warp_timestamp,
+            OP_NUMBER => self.state.roll_block,
+            OP_CHAINID => self.state.chain_id,
+            _ => None,
+        };
+        if let Some(value) = replacement {
+            if let Some(top) = interp.stack_mut().as_slice_mut().last_mut() {
+                *top = value;
+                tracing::trace!("Overrode opcode 0x{:02x} result with {:?}", self.last_opcode, value);
             }
         }
 
         // Reset last_opcode after handling
         self.last_opcode = 0;
     }
-    
-    fn call(&mut self, context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
-        use revm::context_interface::JournalTr;
-        
-        let target = inputs.target_address;
-        
-        tracing::trace!("Inspector::call to {:?}, gas_limit={}", target, inputs.gas_limit);
-        
+
+    fn call(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+        message: &mut Message,
+    ) -> Option<MessageResult> {
+        let target = message.destination;
+
+        tracing::trace!("Inspector::call to {:?}, gas_limit={}", target, message.gas_limit);
+
         // Check if this is a call to the cheatcode address
         if target == HEVM_ADDRESS {
-            // Extract bytes from CallInput using the context (handles SharedBuffer properly)
-            let input_data: Bytes = inputs.input.bytes(context);
-            
+            let input_data: Bytes = message.input.to_bytes(interp.memory());
+
             // Handle startPrank specially - we need to record the caller that invoked startPrank
             // Foundry behavior: startPrank reverts if already pranking
             if input_data.len() >= 4 && &input_data[..4] == startPrankCall::SELECTOR {
@@ -701,35 +662,15 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CheatcodeI
                     // Check if already pranking - Foundry reverts in this case
                     if self.state.start_prank_caller.is_some() {
                         // Return revert - can't start a new prank while one is active
-                        return Some(CallOutcome {
-                            result: InterpreterResult {
-                                result: InstructionResult::Revert,
-                                output: Bytes::from_static(b"already pranking"),
-                                gas: Gas::new(inputs.gas_limit),
-                            },
-                            memory_offset: inputs.return_memory_offset.clone(),
-                            precompile_call_logs: vec![],
-                            was_precompile_called: false,
-                            charged_new_account_state_gas: false,
-                        });
+                        return Some(make_result(InstrStop::Revert, Bytes::from_static(b"already pranking"), message));
                     }
                     
                     self.state.start_prank_caller = Some(decoded.msgSender);
                     // Record the caller of startPrank - this is who the prank should apply to
-                    self.state.prank_origin = Some(inputs.caller);
+                    self.state.prank_origin = Some(message.caller);
                     self.state.prank_depth = self.state.call_depth;
                     
-                    return Some(CallOutcome {
-                        result: InterpreterResult {
-                            result: InstructionResult::Return,
-                            output: Bytes::new(),
-                            gas: Gas::new(inputs.gas_limit),
-                        },
-                        memory_offset: inputs.return_memory_offset.clone(),
-                        precompile_call_logs: vec![],
-                        was_precompile_called: false,
-                        charged_new_account_state_gas: false,
-                    });
+                    return Some(make_result(InstrStop::Return, Bytes::new(), message));
                 }
             }
             
@@ -739,68 +680,33 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CheatcodeI
                 self.state.prank_origin = None;
                 self.state.prank_depth = 0;
                 
-                return Some(CallOutcome {
-                    result: InterpreterResult {
-                        result: InstructionResult::Return,
-                        output: Bytes::new(),
-                        gas: Gas::new(inputs.gas_limit),
-                    },
-                    memory_offset: inputs.return_memory_offset.clone(),
-                    precompile_call_logs: vec![],
-                    was_precompile_called: false,
-                    charged_new_account_state_gas: false,
-                });
+                return Some(make_result(InstrStop::Return, Bytes::new(), message));
             }
             
             // Handle deal(address, uint256) - requires DB access
             if input_data.len() >= 4 && &input_data[..4] == dealCall::SELECTOR {
                 if let Ok(decoded) = dealCall::abi_decode(&input_data) {
-                    // Load account mutably from the journal
-                    if let Ok(mut account_load) = context.journal_mut().load_account_mut(decoded.who) {
-                        // Use the set_balance method on JournaledAccount which properly journals the change
-                        // StateLoad implements DerefMut so we can access the JournaledAccount directly
-                        account_load.data.set_balance(decoded.newBalance);
+                    // Journaled, so a reverting caller frame undoes it
+                    if let Ok(mut account) = interp.host().state_mut().account(&decoded.who) {
+                        account.set_balance(decoded.newBalance);
                     }
                     
-                    return Some(CallOutcome {
-                        result: InterpreterResult {
-                            result: InstructionResult::Return,
-                            output: Bytes::new(),
-                            gas: Gas::new(inputs.gas_limit),
-                        },
-                        memory_offset: inputs.return_memory_offset.clone(),
-                        precompile_call_logs: vec![],
-                        was_precompile_called: false,
-                        charged_new_account_state_gas: false,
-                    });
+                    return Some(make_result(InstrStop::Return, Bytes::new(), message));
                 }
             }
 
             // Handle etch(address, bytes) - requires DB access to set bytecode
             if input_data.len() >= 4 && &input_data[..4] == etchCall::SELECTOR {
                 if let Ok(decoded) = etchCall::abi_decode(&input_data) {
-                    // First, ensure the account exists in the journal by loading it
-                    // This creates the account if it doesn't exist (similar to how deal works)
-                    let _ = context.journal_mut().load_account_mut(decoded.target);
-
-                    // Now use journal's set_code_with_hash to properly set bytecode
-                    use revm::bytecode::Bytecode;
+                    // Journaled; creates the account if it doesn't exist
                     let bytecode = Bytecode::new_raw(decoded.code.clone());
                     let code_hash = bytecode.hash_slow();
-                    context.journal_mut().set_code_with_hash(decoded.target, bytecode, code_hash);
+                    if let Ok(mut account) = interp.host().state_mut().account(&decoded.target) {
+                        account.set_code(code_hash, bytecode);
+                    }
                     tracing::debug!("vm.etch: set code at {:?}, len={}, hash={:?}", decoded.target, decoded.code.len(), code_hash);
 
-                    return Some(CallOutcome {
-                        result: InterpreterResult {
-                            result: InstructionResult::Return,
-                            output: Bytes::new(),
-                            gas: Gas::new(inputs.gas_limit),
-                        },
-                        memory_offset: inputs.return_memory_offset.clone(),
-                        precompile_call_logs: vec![],
-                        was_precompile_called: false,
-                        charged_new_account_state_gas: false,
-                    });
+                    return Some(make_result(InstrStop::Return, Bytes::new(), message));
                 }
             }
 
@@ -810,53 +716,43 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CheatcodeI
                     let count = decoded.count.try_into().unwrap_or(0usize);
                     let output = self.generate_calls(count);
 
-                    return Some(CallOutcome {
-                        result: InterpreterResult {
-                            result: InstructionResult::Return,
-                            output,
-                            gas: Gas::new(inputs.gas_limit),
-                        },
-                        memory_offset: inputs.return_memory_offset.clone(),
-                        precompile_call_logs: vec![],
-                        was_precompile_called: false,
-                        charged_new_account_state_gas: false,
-                    });
+                    return Some(make_result(InstrStop::Return, output, message));
                 }
             }
 
             // Handle vm.load(address, bytes32) — read raw storage slot via journal
             if input_data.len() >= 4 && &input_data[..4] == loadCall::SELECTOR {
                 if let Ok(decoded) = loadCall::abi_decode(&input_data) {
-                    let val = read_storage_via_journal(context, decoded.target, decoded.slot.into());
-                    return Some(make_return(val.to_be_bytes::<32>().to_vec(), inputs));
+                    let val = read_storage_via_journal(interp, decoded.target, decoded.slot.into());
+                    return Some(make_return(val.to_be_bytes::<32>().to_vec(), message));
                 }
             }
 
             // Handle vm.store(address, bytes32, bytes32) — write raw storage slot via journal
             if input_data.len() >= 4 && &input_data[..4] == storeCall::SELECTOR {
                 if let Ok(decoded) = storeCall::abi_decode(&input_data) {
-                    write_storage_via_journal(context, decoded.target, decoded.slot.into(), decoded.value.into());
-                    return Some(make_return(Vec::new(), inputs));
+                    write_storage_via_journal(interp, decoded.target, decoded.slot.into(), decoded.value.into());
+                    return Some(make_return(Vec::new(), message));
                 }
             }
 
             // Handle vm.loadVar(address, bytes32, uint8, uint8)
             if input_data.len() >= 4 && &input_data[..4] == loadVar_2Call::SELECTOR {
                 if let Ok(decoded) = loadVar_2Call::abi_decode(&input_data) {
-                    let raw = read_storage_via_journal(context, decoded.target, decoded.slot.into());
+                    let raw = read_storage_via_journal(interp, decoded.target, decoded.slot.into());
                     let val = extract_packed(raw, decoded.offset as usize, decoded.size as usize);
-                    return Some(make_return(val.to_be_bytes::<32>().to_vec(), inputs));
+                    return Some(make_return(val.to_be_bytes::<32>().to_vec(), message));
                 }
             }
 
             // Handle vm.loadVar(address, string) — named path
             if input_data.len() >= 4 && &input_data[..4] == loadVar_0Call::SELECTOR {
                 if let Ok(decoded) = loadVar_0Call::abi_decode(&input_data) {
-                    match self.resolve_and_read(context, decoded.target, &decoded.path, &[]) {
-                        Ok(val) => return Some(make_return(val.to_be_bytes::<32>().to_vec(), inputs)),
+                    match self.resolve_and_read(interp, decoded.target, &decoded.path, &[]) {
+                        Ok(val) => return Some(make_return(val.to_be_bytes::<32>().to_vec(), message)),
                         Err(e) => {
                             tracing::warn!("vm.load(path) failed: {}", e);
-                            return Some(make_return(U256::ZERO.to_be_bytes::<32>().to_vec(), inputs));
+                            return Some(make_return(U256::ZERO.to_be_bytes::<32>().to_vec(), message));
                         }
                     }
                 }
@@ -865,11 +761,11 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CheatcodeI
             // Handle vm.loadVar(address, string, bytes) — named path + keys
             if input_data.len() >= 4 && &input_data[..4] == loadVar_1Call::SELECTOR {
                 if let Ok(decoded) = loadVar_1Call::abi_decode(&input_data) {
-                    match self.resolve_and_read(context, decoded.target, &decoded.path, &decoded.keys) {
-                        Ok(val) => return Some(make_return(val.to_be_bytes::<32>().to_vec(), inputs)),
+                    match self.resolve_and_read(interp, decoded.target, &decoded.path, &decoded.keys) {
+                        Ok(val) => return Some(make_return(val.to_be_bytes::<32>().to_vec(), message)),
                         Err(e) => {
                             tracing::warn!("vm.load(path, keys) failed: {}", e);
-                            return Some(make_return(U256::ZERO.to_be_bytes::<32>().to_vec(), inputs));
+                            return Some(make_return(U256::ZERO.to_be_bytes::<32>().to_vec(), message));
                         }
                     }
                 }
@@ -878,22 +774,22 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CheatcodeI
             // Handle vm.storeVar(address, string, bytes32) — named path write
             if input_data.len() >= 4 && &input_data[..4] == storeVar_0Call::SELECTOR {
                 if let Ok(decoded) = storeVar_0Call::abi_decode(&input_data) {
-                    match self.resolve_and_write(context, decoded.target, &decoded.path, &[], decoded.value.into()) {
+                    match self.resolve_and_write(interp, decoded.target, &decoded.path, &[], decoded.value.into()) {
                         Ok(()) => {}
                         Err(e) => tracing::warn!("vm.storeVar(path) failed: {}", e),
                     }
-                    return Some(make_return(Vec::new(), inputs));
+                    return Some(make_return(Vec::new(), message));
                 }
             }
 
             // Handle vm.storeVar(address, string, bytes, bytes32) — named path + keys write
             if input_data.len() >= 4 && &input_data[..4] == storeVar_1Call::SELECTOR {
                 if let Ok(decoded) = storeVar_1Call::abi_decode(&input_data) {
-                    match self.resolve_and_write(context, decoded.target, &decoded.path, &decoded.keys, decoded.value.into()) {
+                    match self.resolve_and_write(interp, decoded.target, &decoded.path, &decoded.keys, decoded.value.into()) {
                         Ok(()) => {}
                         Err(e) => tracing::warn!("vm.storeVar(path, keys) failed: {}", e),
                     }
-                    return Some(make_return(Vec::new(), inputs));
+                    return Some(make_return(Vec::new(), message));
                 }
             }
 
@@ -901,10 +797,10 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CheatcodeI
             if input_data.len() >= 4 && &input_data[..4] == storeVar_2Call::SELECTOR {
                 if let Ok(decoded) = storeVar_2Call::abi_decode(&input_data) {
                     write_packed_via_journal(
-                        context, decoded.target, decoded.slot.into(),
+                        interp, decoded.target, decoded.slot.into(),
                         decoded.offset as usize, decoded.size as usize, decoded.value.into(),
                     );
-                    return Some(make_return(Vec::new(), inputs));
+                    return Some(make_return(Vec::new(), message));
                 }
             }
 
@@ -920,7 +816,7 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CheatcodeI
                             tracing::warn!("vm.registerStorageLayout: {}", e);
                         }
                     }
-                    return Some(make_return(Vec::new(), inputs));
+                    return Some(make_return(Vec::new(), message));
                 }
             }
 
@@ -935,7 +831,7 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CheatcodeI
                         }
                         Err(e) => tracing::warn!("vm.registerNamespace: {}", e),
                     }
-                    return Some(make_return(Vec::new(), inputs));
+                    return Some(make_return(Vec::new(), message));
                 }
             }
 
@@ -950,7 +846,7 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CheatcodeI
                         }
                         Err(e) => tracing::warn!("vm.registerNamespace: {}", e),
                     }
-                    return Some(make_return(Vec::new(), inputs));
+                    return Some(make_return(Vec::new(), message));
                 }
             }
 
@@ -972,7 +868,7 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CheatcodeI
                     } else {
                         tracing::warn!("vm.assignStorageLayout: no layout found for '{}'", name);
                     }
-                    return Some(make_return(Vec::new(), inputs));
+                    return Some(make_return(Vec::new(), message));
                 }
             }
 
@@ -992,17 +888,7 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CheatcodeI
             // Use the incoming gas limit to properly track gas
             // IMPORTANT: Use return_memory_offset from inputs so the return data is written
             // to the correct location in the caller's memory
-            return Some(CallOutcome {
-                result: InterpreterResult {
-                    result: InstructionResult::Return,
-                    output: result,
-                    gas: Gas::new(inputs.gas_limit),
-                },
-                memory_offset: inputs.return_memory_offset.clone(),
-                precompile_call_logs: vec![],
-                was_precompile_called: false,
-                charged_new_account_state_gas: false,
-            });
+            return Some(make_result(InstrStop::Return, result, message));
         }
         
         // Apply prank if set (modify the caller for the next call)
@@ -1012,22 +898,21 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CheatcodeI
         // The Target call should have msg.sender=ADMIN
         // But if Target calls SubTarget, that should have msg.sender=Target (NOT ADMIN)
         
-        let current_caller = inputs.caller;
+        let current_caller = message.caller;
 
         // Debug: log call details when prank is active
         if self.state.start_prank_caller.is_some() || self.state.prank_caller.is_some() {
             tracing::debug!(
-                "Call with prank active: target={:?}, caller={:?}, prank_origin={:?}, start_prank_caller={:?}, prank_caller={:?}, transfers_value={}",
-                target, current_caller, self.state.prank_origin, self.state.start_prank_caller, self.state.prank_caller, inputs.transfers_value()
+                "Call with prank active: target={:?}, caller={:?}, prank_origin={:?}, start_prank_caller={:?}, prank_caller={:?}, value={}",
+                target, current_caller, self.state.prank_origin, self.state.start_prank_caller, self.state.prank_caller, message.value
             );
         }
 
-        // Single unified prank application — now correct on value-bearing calls too.
-        let outcome = self.apply_prank_to_call(context, inputs);
-        if current_caller != inputs.caller {
+        let outcome = self.apply_prank_to_call(interp, message);
+        if current_caller != message.caller {
             tracing::debug!(
                 "Applied prank: caller changed from {:?} to {:?}",
-                current_caller, inputs.caller
+                current_caller, message.caller
             );
         }
         outcome
@@ -1035,26 +920,25 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CheatcodeI
 
     fn call_end(
         &mut self,
-        context: &mut CTX,
-        inputs: &CallInputs,
-        outcome: &mut CallOutcome,
+        interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+        message: &Message,
+        result: &mut MessageResult,
     ) {
         // Resolve a pending pranked value transfer (no-op unless one is pending).
-        self.finish_prank_value_transfer(context, inputs, outcome);
+        self.finish_prank_value_transfer(interp, message, result);
 
         // Cheap any-depth assertion-failure detection. Mirrors the equivalent
         // logic in CombinedInspector so callers that use only this inspector
         // (notably `EvmState::exec_tx`, hit by every shrink replay) still
         // observe nested `assert(false)` failures from sub-calls.
-        use revm::interpreter::InstructionResult;
-        match outcome.result.result {
-            InstructionResult::Revert if !self.nested_panic_1 => {
-                let out = &outcome.result.output;
+        match result.stop {
+            InstrStop::Revert if !self.nested_panic_1 => {
+                let out = &result.output;
                 if out.len() >= 4 + 32 && out[..4] == PANIC_SELECTOR && out[4 + 31] == 1 {
                     self.nested_panic_1 = true;
                 }
             }
-            InstructionResult::InvalidFEOpcode | InstructionResult::OpcodeNotFound => {
+            InstrStop::InvalidFEOpcode | InstrStop::OpcodeNotFound => {
                 self.nested_invalid_fe = true;
             }
             _ => {}
@@ -1063,22 +947,22 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CheatcodeI
 
     fn create(
         &mut self,
-        _context: &mut CTX,
-        inputs: &mut revm::interpreter::CreateInputs,
-    ) -> Option<revm::interpreter::CreateOutcome> {
+        _interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+        message: &mut Message,
+    ) -> Option<MessageResult> {
         // Apply prank to CREATE operations
-        let current_caller = inputs.caller();
+        let current_caller = message.caller;
 
         // Check for single-use prank first
         if let Some(prank_addr) = self.state.prank_caller.take() {
             // Single prank - apply once and clear
-            inputs.set_call(prank_addr);
+            message.caller = prank_addr;
             tracing::debug!("Applied single prank to CREATE: caller changed from {:?} to {:?}", current_caller, prank_addr);
         } else if let Some(prank_addr) = self.state.start_prank_caller {
             // Persistent prank - only apply if caller matches the prank origin
             // prank_origin is set when startPrank is called
             if self.state.prank_origin == Some(current_caller) {
-                inputs.set_call(prank_addr);
+                message.caller = prank_addr;
                 tracing::debug!("Applied startPrank to CREATE: caller changed from {:?} to {:?}", current_caller, prank_addr);
             }
         }
@@ -1087,49 +971,50 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CheatcodeI
     }
 }
 
-/// Build a failed CallOutcome (used to short-circuit a rejected pranked value transfer).
-fn call_error(result: InstructionResult, inputs: &CallInputs) -> CallOutcome {
-    CallOutcome {
-        result: InterpreterResult {
-            result,
-            output: Bytes::new(),
-            gas: Gas::new(inputs.gas_limit),
-        },
-        memory_offset: inputs.return_memory_offset.clone(),
-        precompile_call_logs: vec![],
-        was_precompile_called: false,
-        charged_new_account_state_gas: false,
-    }
+/// The opcodes whose result vm.warp/vm.roll/vm.chainId override.
+pub(crate) fn env_opcodes() -> OpcodeSet {
+    let mut set = OpcodeSet::EMPTY;
+    set.insert(OP_TIMESTAMP);
+    set.insert(OP_NUMBER);
+    set.insert(OP_CHAINID);
+    set
 }
 
-fn read_storage_via_journal<CTX: ContextTr>(context: &mut CTX, target: Address, slot: U256) -> U256 {
-    use revm::context_interface::JournalTr;
-    if context.journal_mut().load_account_mut(target).is_err() {
+/// A cheatcode's result: no gas charged.
+pub(crate) fn make_result(stop: InstrStop, output: Bytes, message: &Message) -> MessageResult {
+    MessageResult::<BaseEvmTypes> { stop, gas: GasTracker::new(message.gas_limit), output, ..Default::default() }
+}
+
+/// Build a failed result (used to short-circuit a rejected pranked value transfer).
+fn call_error(stop: InstrStop, message: &Message) -> MessageResult {
+    make_result(stop, Bytes::new(), message)
+}
+
+fn read_storage_via_journal(interp: &mut Interpreter<'_, '_, BaseEvmTypes>, target: Address, slot: U256) -> U256 {
+    let state = interp.host().state_mut();
+    if state.account(&target).is_err() {
         return U256::ZERO;
     }
-    let slot_revm = revm::primitives::U256::from_be_bytes(slot.to_be_bytes::<32>());
-    context.journal_mut().sload(target, slot_revm)
-        .map(|r| U256::from_be_bytes(r.data.to_be_bytes::<32>()))
-        .unwrap_or(U256::ZERO)
+    state.storage_slot(&target, slot).map(|s| s.current()).unwrap_or(U256::ZERO)
 }
 
-fn write_storage_via_journal<CTX: ContextTr>(context: &mut CTX, target: Address, slot: U256, value: U256) {
-    use revm::context_interface::JournalTr;
-    if context.journal_mut().load_account_mut(target).is_err() {
+fn write_storage_via_journal(interp: &mut Interpreter<'_, '_, BaseEvmTypes>, target: Address, slot: U256, value: U256) {
+    let state = interp.host().state_mut();
+    if state.account(&target).is_err() {
         return;
     }
-    let slot_revm = revm::primitives::U256::from_be_bytes(slot.to_be_bytes::<32>());
-    let val_revm = revm::primitives::U256::from_be_bytes(value.to_be_bytes::<32>());
-    let _ = context.journal_mut().sstore(target, slot_revm, val_revm);
+    if let Ok(mut handle) = state.storage_slot(&target, slot) {
+        handle.set(value);
+    }
 }
 
 /// Write a packed value into a storage slot: read the slot, mask out the old
 /// bits at (offset, size), insert the new value, write back.
-fn write_packed_via_journal<CTX: ContextTr>(
-    context: &mut CTX, target: Address, slot: U256,
+fn write_packed_via_journal(
+    interp: &mut Interpreter<'_, '_, BaseEvmTypes>, target: Address, slot: U256,
     offset: usize, size: usize, value: U256,
 ) {
-    let raw = read_storage_via_journal(context, target, slot);
+    let raw = read_storage_via_journal(interp, target, slot);
     let shift = offset * 8;
     let mask = if size >= 32 {
         U256::MAX
@@ -1139,21 +1024,11 @@ fn write_packed_via_journal<CTX: ContextTr>(
     // Clear the target bits, insert new value
     let cleared = raw & !(mask << shift);
     let new_val = cleared | ((value & mask) << shift);
-    write_storage_via_journal(context, target, slot, new_val);
+    write_storage_via_journal(interp, target, slot, new_val);
 }
 
-fn make_return(output: Vec<u8>, inputs: &CallInputs) -> CallOutcome {
-    CallOutcome {
-        result: InterpreterResult {
-            result: InstructionResult::Return,
-            output: Bytes::from(output),
-            gas: Gas::new(inputs.gas_limit),
-        },
-        memory_offset: inputs.return_memory_offset.clone(),
-        precompile_call_logs: vec![],
-        was_precompile_called: false,
-        charged_new_account_state_gas: false,
-    }
+fn make_return(output: Vec<u8>, message: &Message) -> MessageResult {
+    make_result(InstrStop::Return, Bytes::from(output), message)
 }
 
 /// Parse a layout string — tries JSON first, falls back to compact format.

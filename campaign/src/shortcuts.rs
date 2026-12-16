@@ -11,10 +11,9 @@
 
 use alloy_dyn_abi::{DynSolValue, JsonAbiExt};
 use alloy_primitives::{Address, Bytes, U256};
-use revm::{
-    context_interface::ContextTr,
-    interpreter::{interpreter_types::InterpreterTypes, CallInputs, CallOutcome, Interpreter},
-    Inspector,
+use evm2::{
+    interpreter::{Interpreter, Message, MessageResult},
+    BaseEvmTypes, Inspector, InspectorConfig,
 };
 
 use evm::{
@@ -61,17 +60,22 @@ impl CallCaptureInspector {
     }
 }
 
-impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CallCaptureInspector {
-    fn step(&mut self, _interp: &mut Interpreter<INTR>, _context: &mut CTX) {
+impl Inspector<BaseEvmTypes> for CallCaptureInspector {
+    fn inspector_config(&self) -> InspectorConfig {
         // We don't need opcode-level tracing, just call tracking
+        InspectorConfig::without_steps()
     }
 
-    fn call(&mut self, context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
+    fn call(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+        message: &mut Message,
+    ) -> Option<MessageResult> {
         // Increment depth when entering a call
         self.depth += 1;
 
-        let target = inputs.target_address;
-        let caller = inputs.caller;
+        let target = message.destination;
+        let caller = message.caller;
 
         // Skip precompiles (addresses 0x1-0x9)
         let is_precompile = target.0[..19] == [0u8; 19] && target.0[19] < 10;
@@ -86,11 +90,11 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CallCaptur
         );
 
         if !is_precompile && is_from_target {
-            let calldata = inputs.input.bytes(context);
+            let calldata = message.input.to_bytes(interp.memory());
             self.captured_calls.push(CapturedCall {
                 target,
                 calldata,
-                value: inputs.value.get(),
+                value: message.value,
                 caller,
             });
         }
@@ -98,7 +102,12 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CallCaptur
         None
     }
 
-    fn call_end(&mut self, _context: &mut CTX, _inputs: &CallInputs, _outcome: &mut CallOutcome) {
+    fn call_end(
+        &mut self,
+        _interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+        _message: &Message,
+        _result: &mut MessageResult,
+    ) {
         // Decrement depth when exiting a call
         self.depth = self.depth.saturating_sub(1);
     }
@@ -174,63 +183,16 @@ fn execute_with_call_capture(
     target: Address,
     calldata: Bytes,
 ) -> anyhow::Result<Vec<CapturedCall>> {
-    use alloy_primitives::TxKind;
-    use revm::{Context, DatabaseCommit, InspectEvm, MainBuilder, MainContext};
-
-    let nonce = vm.get_nonce(caller);
-    let block_number = alloy_primitives::U256::from(vm.block_number);
-    let block_timestamp = alloy_primitives::U256::from(vm.timestamp);
-    let gas_limit = vm.gas_limit;
-
-    // Create our call capture inspector
     let mut inspector = CallCaptureInspector::new(target);
+    let succeeded = vm
+        .call_with_inspector(caller, target, calldata, &mut inspector)
+        .map_err(|e| anyhow::anyhow!("EVM error: {e}"))?;
 
-    let ctx = Context::mainnet()
-        .with_db(&mut vm.db)
-        .modify_cfg_chained(|cfg| {
-            cfg.limit_contract_code_size = Some(usize::MAX);
-            cfg.limit_contract_initcode_size = Some(usize::MAX);
-            cfg.disable_balance_check = true;
-            cfg.disable_block_gas_limit = true;
-            cfg.disable_eip3607 = true;
-            cfg.disable_base_fee = true;
-        })
-        .modify_tx_chained(|tx_env| {
-            tx_env.caller = caller;
-            tx_env.kind = TxKind::Call(target);
-            tx_env.value = alloy_primitives::U256::ZERO;
-            tx_env.data = calldata;
-            tx_env.gas_limit = gas_limit;
-            tx_env.nonce = nonce;
-            tx_env.gas_price = 0;
-        })
-        .modify_block_chained(|block| {
-            block.number = block_number;
-            block.timestamp = block_timestamp;
-            block.gas_limit = gas_limit;
-        });
-
-    let tx_env = ctx.tx.clone();
-
-    let result_and_state = {
-        let mut evm = ctx.build_mainnet_with_inspector(&mut inspector);
-        evm.inspect_tx(tx_env)
-            .map_err(|e| anyhow::anyhow!("EVM error: {:?}", e))?
-    };
-
-    // Commit state changes (shortcuts may set up state we want to preserve)
-    vm.db.commit(result_and_state.state);
-
-    // Check if execution was successful - only return calls on success
-    match &result_and_state.result {
-        revm::context_interface::result::ExecutionResult::Success { .. } => {
-            Ok(inspector.captured_calls)
-        }
-        revm::context_interface::result::ExecutionResult::Revert { .. } => {
-            // Don't return calls from reverted shortcuts
-            Ok(vec![])
-        }
-        revm::context_interface::result::ExecutionResult::Halt { .. } => Ok(vec![]),
+    // Only return calls from a shortcut that succeeded; its state changes are kept
+    if succeeded {
+        Ok(inspector.captured_calls)
+    } else {
+        Ok(vec![])
     }
 }
 

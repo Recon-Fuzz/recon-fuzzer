@@ -34,6 +34,7 @@ crossbeam-channel = "0.5"
 dirs = "6.0.0"
 notify = "8"
 notify-debouncer-mini = "0.7"
+mimalloc = "0.1.52"
 
 [dev-dependencies]
 abi.workspace = true

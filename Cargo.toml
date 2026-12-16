@@ -12,14 +12,28 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.18"
+version = "0.4.19"
 edition = "2021"
 license = "GPL-2.0"
 authors = ["Recon-Fuzzer Contributors"]
 
 [workspace.dependencies]
 # EVM
-revm = { version = "41.0.0", default-features = false, features = ["blst", "c-kzg", "portable", "secp256k1", "std", "serde", "tracer", "optional_balance_check", "optional_block_gas_limit", "optional_eip3607", "optional_no_base_fee"] }
+# evm2's defaults minus `gmp` and `bn254-mcl`, which build GMP and mcl from
+# source; modexp and bn254 use evm2's Rust code instead, as in Foundry.
+evm2 = { version = "1.0.0", default-features = false, features = [
+    "std",
+    "map-foldhash",
+    "parse",
+    "asm-keccak",
+    "secp256k1",
+    "blst",
+    "portable",
+    "p256-aws-lc-rs",
+    "c-kzg",
+    "serde",
+] }
+evm2-inspectors = "1.0.0"
 
 # Ethereum primitives
 alloy = { version = "2.2.0", features = ["full"] }
@@ -66,6 +80,10 @@ recon-web = { path = "web-core" }
 hex = "0.4"
 hex-literal = "1.1.0"
 askama = "0.16"
+
+# evm2 is about 30% slower in debug builds without this (foundry-rs/foundry#18263).
+[profile.dev.package.evm2]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

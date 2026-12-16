@@ -874,8 +874,8 @@ pub fn execute_sequence_worker_with_checkpoints(
         }
 
         // Capture addresses from CREATE transactions
-        if let Some(revm::context_interface::result::ExecutionResult::Success {
-            output: revm::context_interface::result::Output::Create(_, Some(addr)),
+        if let Some(evm::types::ExecOutcome {
+            status: evm::types::ExecStatus::Created(Some(addr)),
             ..
         }) = &vm.last_result
         {
@@ -1158,8 +1158,8 @@ pub fn execute_sequence_worker(
         }
 
         // Capture addresses from top-level CREATE transactions
-        if let Some(revm::context_interface::result::ExecutionResult::Success {
-            output: revm::context_interface::result::Output::Create(_, Some(addr)),
+        if let Some(evm::types::ExecOutcome {
+            status: evm::types::ExecStatus::Created(Some(addr)),
             ..
         }) = &vm.last_result
         {

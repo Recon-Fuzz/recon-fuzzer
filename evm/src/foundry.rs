@@ -914,7 +914,7 @@ pub fn deploy_with_linking(
     target_addr: Address,
     coverage_ref: &std::sync::Arc<parking_lot::RwLock<crate::exec::CoverageMap>>,
     codehash_map: &std::sync::Arc<parking_lot::RwLock<crate::coverage::MetadataToCodehash>>,
-) -> Result<(Address, revm_inspectors::tracing::CallTraceArena)> {
+) -> Result<(Address, evm2_inspectors::tracing::CallTraceArena)> {
     deploy_with_linking_and_value(vm, project, contract_name, deployer, target_addr, U256::ZERO, coverage_ref, codehash_map)
 }
 
@@ -929,7 +929,7 @@ pub fn deploy_with_linking_and_value(
     value: U256,
     coverage_ref: &std::sync::Arc<parking_lot::RwLock<crate::exec::CoverageMap>>,
     codehash_map: &std::sync::Arc<parking_lot::RwLock<crate::coverage::MetadataToCodehash>>,
-) -> Result<(Address, revm_inspectors::tracing::CallTraceArena)> {
+) -> Result<(Address, evm2_inspectors::tracing::CallTraceArena)> {
     // Deploy libraries and get linked bytecode
     // Pass target_addr as reserved to avoid deploying libraries at that address
     let linked_bytecode = project.deploy_libraries_and_link(vm, contract_name, deployer, Some(target_addr), coverage_ref, codehash_map)?;

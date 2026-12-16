@@ -1,26 +1,27 @@
 //! Coverage inspectors
 //!
-//! Runtime coverage tracking using REVM inspectors.
+//! Runtime coverage tracking using evm2 inspectors.
 //! Provides CombinedInspector for main fuzzing loop and TracingWithCheatcodes for detailed tracing.
 
-use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
-use revm::{
-    context_interface::ContextTr,
-    interpreter::interpreter_types::{InputsTr, InterpreterTypes, Jumps, LegacyBytecode, StackTr},
-    interpreter::{
-        CallInputs, CallOutcome, Gas, InstructionResult, Interpreter, InterpreterResult,
-    },
-    Inspector,
+use alloy_primitives::{keccak256, Address, B256, U256};
+use evm2::{
+    interpreter::{InstrStop, Interpreter, Message, MessageResult},
+    BaseEvmTypes, Inspector, InspectorConfig, OpcodeSet,
 };
-use revm::context_interface::journaled_state::account::JournaledAccountTr;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::cheatcodes::{CheatcodeInspector, CheatcodeState, HEVM_ADDRESS};
+use crate::cheatcodes::{env_opcodes, CheatcodeInspector, CheatcodeState};
 
 /// JUMPI opcode (0x57) - conditional branch
 const OP_JUMPI: u8 = 0x57;
 /// JUMP opcode. With JUMPI, marks the frame so the NEXT opcode emits an edge.
 const OP_JUMP: u8 = 0x56;
+/// Opcodes that end a frame
+const OP_STOP: u8 = 0x00;
+const OP_RETURN: u8 = 0xf3;
+const OP_REVERT: u8 = 0xfd;
+const OP_INVALID: u8 = 0xfe;
+const OP_SELFDESTRUCT: u8 = 0xff;
 
 /// Known CBOR metadata prefixes in Solidity bytecode
 /// These mark the start of the metadata section which is identical
@@ -287,38 +288,6 @@ pub fn resolve_codehash(
 /// and use bytecode length as a tiebreaker at runtime
 pub type MetadataToCodehash = FxHashMap<B256, Vec<(usize, B256)>>;
 
-/// Inspector for collecting coverage information
-#[derive(Debug, Default, Clone)]
-pub struct CoverageInspector {
-    /// Set of executed (address, pc, stack_depth)
-    pub touched: FxHashSet<(Address, usize, u64)>,
-}
-
-impl CoverageInspector {
-    pub fn new() -> Self {
-        Self {
-            touched: FxHashSet::default(),
-        }
-    }
-}
-
-impl<CTX, INTR: InterpreterTypes> Inspector<CTX, INTR> for CoverageInspector {
-    fn step(&mut self, interp: &mut Interpreter<INTR>, _context: &mut CTX) {
-        // Use Jumps trait to access PC
-        let pc = interp.bytecode.pc();
-
-        // Use InputsTr to get the target address (contract being executed)
-        let contract_addr = interp.input.target_address();
-
-        // Use StackTr to get the stack length
-        let stack_len = interp.stack.len() as u64;
-
-        if !contract_addr.is_zero() {
-            self.touched.insert((contract_addr, pc, stack_len));
-        }
-    }
-}
-
 /// Minimal PC counter for deployment coverage tracking
 ///
 /// This inspector ONLY tracks (codehash, pc, call_depth) tuples.
@@ -352,9 +321,9 @@ impl DeploymentPcCounter {
     }
 }
 
-impl<CTX, INTR: InterpreterTypes> Inspector<CTX, INTR> for DeploymentPcCounter {
-    fn step(&mut self, interp: &mut Interpreter<INTR>, _context: &mut CTX) {
-        let pc = interp.bytecode.pc();
+impl Inspector<BaseEvmTypes> for DeploymentPcCounter {
+    fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+        let pc = interp.pc();
         let depth = self.call_depth;
 
         // If we're in a CREATE context, use the pre-computed codehash from the stack
@@ -365,11 +334,11 @@ impl<CTX, INTR: InterpreterTypes> Inspector<CTX, INTR> for DeploymentPcCounter {
             create_codehash
         } else {
             // Not in a CREATE context - compute codehash from interpreter's bytecode
-            let contract_addr = interp.input.target_address();
+            let contract_addr = interp.message().destination;
 
             // Log first step at each depth to verify we're tracking correctly
             if pc == 0 {
-                let bytecode = interp.bytecode.bytecode_slice();
+                let bytecode = interp.original_bytecode_slice();
                 tracing::debug!(
                     "DeploymentPcCounter::step first PC (non-CREATE): depth={}, addr={:?}, bytecode_len={}",
                     depth, contract_addr, bytecode.len()
@@ -380,7 +349,7 @@ impl<CTX, INTR: InterpreterTypes> Inspector<CTX, INTR> for DeploymentPcCounter {
                 return; // Skip if no valid address
             }
 
-            let bytecode = interp.bytecode.bytecode_slice();
+            let bytecode = interp.original_bytecode_slice();
             let bytecode_ptr = bytecode.as_ptr() as usize;
             let bytecode_len = bytecode.len();
             let ptr_key = (bytecode_ptr, bytecode_len);
@@ -411,32 +380,28 @@ impl<CTX, INTR: InterpreterTypes> Inspector<CTX, INTR> for DeploymentPcCounter {
         self.touched.push((codehash, pc, depth));
     }
 
-    fn call(&mut self, _context: &mut CTX, _inputs: &mut CallInputs) -> Option<CallOutcome> {
+    fn call(&mut self, _interp: &mut Interpreter<'_, '_, BaseEvmTypes>, _message: &mut Message) -> Option<MessageResult> {
         self.call_depth += 1;
         None // Let CheatcodeInspector handle cheatcodes
     }
 
-    fn call_end(&mut self, _context: &mut CTX, _inputs: &CallInputs, _outcome: &mut CallOutcome) {
+    fn call_end(&mut self, _interp: &mut Interpreter<'_, '_, BaseEvmTypes>, _message: &Message, _result: &mut MessageResult) {
         if self.call_depth > 0 {
             self.call_depth -= 1;
         }
     }
 
-    fn create(
-        &mut self,
-        _context: &mut CTX,
-        inputs: &mut revm::interpreter::CreateInputs,
-    ) -> Option<revm::interpreter::CreateOutcome> {
+    fn create(&mut self, _interp: &mut Interpreter<'_, '_, BaseEvmTypes>, message: &mut Message) -> Option<MessageResult> {
         self.call_depth += 1;
 
         // Compute the codehash for this CREATE's init code
         // This is pushed onto a stack so we know which codehash to use during constructor execution
-        let init_code = inputs.init_code();
+        let init_code = message.code.original_byte_slice();
         let init_code_len = init_code.len();
         let codehash = {
             let map = self.metadata_to_codehash.read();
             // Use unified resolve_codehash which handles EIP-1167 proxies and standard contracts
-            resolve_codehash(&map, &init_code)
+            resolve_codehash(&map, init_code)
         }
         .unwrap_or_else(|| {
             // Final fallback: use init code LENGTH as pseudo-codehash
@@ -461,17 +426,12 @@ impl<CTX, INTR: InterpreterTypes> Inspector<CTX, INTR> for DeploymentPcCounter {
         None
     }
 
-    fn create_end(
-        &mut self,
-        _context: &mut CTX,
-        _inputs: &revm::interpreter::CreateInputs,
-        outcome: &mut revm::interpreter::CreateOutcome,
-    ) {
+    fn create_end(&mut self, _interp: &mut Interpreter<'_, '_, BaseEvmTypes>, _message: &Message, result: &mut MessageResult) {
         tracing::debug!(
             "DeploymentPcCounter::create_end: depth={}, result={:?}, address={:?}",
             self.call_depth,
-            outcome.result.result,
-            outcome.address
+            result.stop,
+            result.created_address
         );
 
         // Pop the codehash for this CREATE context
@@ -542,8 +502,20 @@ pub struct EdgeFrame {
     pub just_jumped: bool,
     /// PC of the previous opcode in this frame.
     pub last_pc: u64,
-    /// Contract key for this frame, resolved once on the first opcode.
-    pub codehash: B256,
+    /// Contract id of this frame (an index into `ContractTable::keys`), set
+    /// with the entry marker. `None` exits are recorded under `B256::ZERO`.
+    pub code: Option<u32>,
+}
+
+/// One coverage entry recorded during a transaction. `code` is a
+/// [`ContractTable`] id; `key` is the pc in Full mode and the medusa
+/// marker in Edge mode, where `depth` is always 0. 16 bytes; `code` comes
+/// first in the sort order, so a sorted buffer groups each contract's entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Touch {
+    pub code: u32,
+    pub depth: u32,
+    pub key: u64,
 }
 
 /// Initial capacity for touched Vec - avoids reallocation for most transactions
@@ -553,11 +525,129 @@ pub const TOUCHED_INITIAL_CAPACITY: usize = 4096;
 /// Selector keccak256("Panic(uint256)")[..4] — Solidity 0.8+ Panic revert prefix.
 const PANIC_SELECTOR: [u8; 4] = [0x4e, 0x48, 0x7b, 0x71];
 
+/// Codes by dense id, with their coverage key as a column. Keyed by runtime
+/// code hash, as Echidna, Foundry's edge coverage and driller key theirs;
+/// codes that share a compile-time codehash share a coverage key.
+#[derive(Debug, Clone, Default)]
+pub struct ContractTable {
+    ids: FxHashMap<B256, u32>,
+    /// Coverage key (compile-time codehash) of each id.
+    pub keys: Vec<B256>,
+}
+
+impl ContractTable {
+    /// The id of the code hashed `code_hash`, adding a row the first time.
+    fn id(
+        &mut self,
+        code_hash: B256,
+        bytecode: &[u8],
+        metadata_to_codehash: &parking_lot::RwLock<MetadataToCodehash>,
+    ) -> u32 {
+        if let Some(&id) = self.ids.get(&code_hash) {
+            return id;
+        }
+        let key = resolve_codehash(&metadata_to_codehash.read(), bytecode).unwrap_or_else(|| {
+            // Unknown code: group by length, so proxies and constructor
+            // arguments don't each make a new contract.
+            let mut len_bytes = [0u8; 32];
+            len_bytes[24..32].copy_from_slice(&(bytecode.len() as u64).to_be_bytes());
+            B256::from(len_bytes)
+        });
+        self.push(code_hash, key)
+    }
+
+    /// The row with coverage key `B256::ZERO`, for an Edge exit marker of a
+    /// frame whose entry recorded no code.
+    fn zero_id(&mut self) -> u32 {
+        // No code hashes to zero, so this can't collide with a real row.
+        match self.ids.get(&B256::ZERO) {
+            Some(&id) => id,
+            None => self.push(B256::ZERO, B256::ZERO),
+        }
+    }
+
+    fn push(&mut self, code_hash: B256, key: B256) -> u32 {
+        let id = self.keys.len() as u32;
+        self.keys.push(key);
+        self.ids.insert(code_hash, id);
+        id
+    }
+}
+
+/// A worker's dense view of the shared [`CoverageMap`]: only bits it has
+/// seen the shared map hold, so a transaction whose entries are all here adds
+/// nothing and skips the shared map and its lock. Indexed by [`ContractTable`]
+/// id, so it is reset with the table, and when the shared map is replaced.
+#[derive(Debug, Clone, Default)]
+pub struct LocalCoverage {
+    /// The shared map these bits came from. A `Weak` keeps its allocation
+    /// from being reused by a new map while this view exists.
+    map: std::sync::Weak<parking_lot::RwLock<CoverageMap>>,
+    /// Full mode: `[contract id][pc]` -> (depth bits, result bits).
+    full: Vec<Vec<(u64, u64)>>,
+    /// Edge mode: markers seen, per contract id.
+    edge: Vec<FxHashSet<u64>>,
+}
+
+impl LocalCoverage {
+    /// Points the view at `map`, clearing it if that's a different map.
+    pub fn bind(&mut self, map: &std::sync::Arc<parking_lot::RwLock<CoverageMap>>) {
+        if !std::ptr::eq(self.map.as_ptr(), std::sync::Arc::as_ptr(map)) {
+            *self = Self { map: std::sync::Arc::downgrade(map), ..Self::default() };
+        }
+    }
+
+    /// Whether the shared map is known to hold `t`'s depth bit, and
+    /// `result_bit` if given.
+    #[inline]
+    pub fn covers(&self, t: &Touch, edge: bool, depth_bit: u64, result_bit: Option<u64>) -> bool {
+        if edge {
+            return self.edge.get(t.code as usize).is_some_and(|set| set.contains(&t.key));
+        }
+        let Some(&(depths, results)) =
+            self.full.get(t.code as usize).and_then(|pcs| pcs.get(t.key as usize))
+        else {
+            return false;
+        };
+        depths & depth_bit != 0 && result_bit.is_none_or(|bit| results & bit != 0)
+    }
+
+    /// Records that the shared map holds `t`'s bits.
+    pub fn record(&mut self, t: &Touch, edge: bool, depth_bit: u64, result_bit: Option<u64>) {
+        let code = t.code as usize;
+        if edge {
+            if self.edge.len() <= code {
+                self.edge.resize_with(code + 1, FxHashSet::default);
+            }
+            self.edge[code].insert(t.key);
+            return;
+        }
+        if self.full.len() <= code {
+            self.full.resize_with(code + 1, Vec::new);
+        }
+        let pcs = &mut self.full[code];
+        let pc = t.key as usize;
+        if pcs.len() <= pc {
+            pcs.resize(pc + 1, (0, 0));
+        }
+        pcs[pc].0 |= depth_bit;
+        if let Some(bit) = result_bit {
+            pcs[pc].1 |= bit;
+        }
+    }
+}
+
 /// Combined inspector for coverage tracking AND cheatcode handling
 #[derive(Debug, Clone)]
 pub struct CombinedInspector {
-    /// Coverage data: (codehash, pc, call_depth)
-    pub touched: Vec<(B256, usize, u64)>,
+    /// Coverage entries of the current transaction, in execution order.
+    pub touched: Vec<Touch>,
+    /// Contract table: each code this worker has run gets a dense id, its
+    /// row here, the first time a frame (or a CREATE) meets it. Kept across
+    /// transactions; `Touch::code` is an id into it.
+    pub contracts: ContractTable,
+    /// Coverage this worker knows the shared map holds, by contract id.
+    pub local: LocalCoverage,
     /// Current call depth (number of nested CALL frames)
     /// Incremented in call(), decremented in call_end()
     /// this tracks `length vm.frames`
@@ -569,14 +659,6 @@ pub struct CombinedInspector {
     /// Set to true if any sub-call halted with `InvalidFEOpcode` — the older
     /// encoding for `assert` (0xfe). Detection is one match arm in `call_end`.
     pub nested_invalid_fe: bool,
-    /// Cache of metadata_hash -> compile-time codehash
-    /// NOTE: We key by metadata_hash (bytecode identity) not address, because for DELEGATECALL
-    /// the same address can execute different bytecode (caller vs library)
-    pub codehash_cache: FxHashMap<B256, B256>,
-    /// Fast cache: (bytecode_ptr, bytecode_len) -> codehash
-    /// This avoids re-computing metadata_hash for the same bytecode in a single tx
-    /// The bytecode pointer is stable within a single interpreter execution
-    pub bytecode_ptr_cache: FxHashMap<(usize, usize), B256>,
     /// Map from metadata hash to compile-time codehash (shared, built at startup)
     pub metadata_to_codehash: std::sync::Arc<parking_lot::RwLock<MetadataToCodehash>>,
     /// Cheatcode state
@@ -589,10 +671,25 @@ pub struct CombinedInspector {
     /// Per-frame state for [`CoverageMode::Edge`], indexed by call depth.
     /// Grown on demand; never shrunk, so a deep sequence pays the allocation once.
     pub edge_frames: Vec<EdgeFrame>,
+    /// Coverage key of the running frame at each call depth, resolved once in
+    /// `initialize_interp` so `step` doesn't look it up per opcode. `None` for
+    /// a frame that records nothing.
+    frame_codes: Vec<Option<u32>>,
+    /// Full mode: index into `seen` of the running frame at each call depth.
+    frame_seen: Vec<u32>,
+    /// Full mode: per (code id, depth), a bitset of the pcs already pushed to
+    /// `touched` this transaction, so a loop records each pc once.
+    seen: Vec<Vec<u64>>,
+    /// How many of `seen` this transaction uses; the rest are zeroed spares.
+    seen_used: usize,
+    seen_ids: FxHashMap<(u32, u32), u32>,
+    /// Full mode: the transaction's last stepped `(code id, pc)`, which gets
+    /// the result bit. `touched` holds each pc once, so its last entry isn't it.
+    pub last_touch: Option<(u32, u64)>,
     /// Stack of codehashes for nested CREATE contexts
     /// When CREATE is called, we compute and push the init code's codehash
     /// This ensures we track the correct codehash during constructor execution
-    pub create_codehash_stack: Vec<B256>,
+    pub create_codehash_stack: Vec<u32>,
 }
 
 impl Default for CombinedInspector {
@@ -605,16 +702,22 @@ impl CombinedInspector {
     pub fn new() -> Self {
         Self {
             touched: Vec::with_capacity(TOUCHED_INITIAL_CAPACITY),
+            contracts: ContractTable::default(),
+            local: LocalCoverage::default(),
             call_depth: 0, // Start at 0, incremented on first call
             nested_panic_1: false,
             nested_invalid_fe: false,
-            codehash_cache: FxHashMap::default(),
-            bytecode_ptr_cache: FxHashMap::default(),
             metadata_to_codehash: std::sync::Arc::new(parking_lot::RwLock::new(FxHashMap::default())),
             cheatcode: CheatcodeInspector::new(),
             created_addresses: Vec::new(),
             coverage_mode: CoverageMode::Full,
             edge_frames: Vec::new(),
+            frame_codes: Vec::new(),
+            frame_seen: Vec::new(),
+            seen: Vec::new(),
+            seen_used: 0,
+            seen_ids: FxHashMap::default(),
+            last_touch: None,
             create_codehash_stack: Vec::new(),
         }
     }
@@ -625,17 +728,41 @@ impl CombinedInspector {
     ) -> Self {
         Self {
             touched: Vec::with_capacity(TOUCHED_INITIAL_CAPACITY),
+            contracts: ContractTable::default(),
+            local: LocalCoverage::default(),
             call_depth: 0,
             nested_panic_1: false,
             nested_invalid_fe: false,
-            codehash_cache: FxHashMap::default(),
-            bytecode_ptr_cache: FxHashMap::default(),
             metadata_to_codehash,
             cheatcode: CheatcodeInspector::new(),
             created_addresses: Vec::new(),
             coverage_mode: CoverageMode::Full,
             edge_frames: Vec::new(),
+            frame_codes: Vec::new(),
+            frame_seen: Vec::new(),
+            seen: Vec::new(),
+            seen_used: 0,
+            seen_ids: FxHashMap::default(),
+            last_touch: None,
             create_codehash_stack: Vec::new(),
+        }
+    }
+
+    /// Readies a reused inspector for the next transaction: clears per-tx
+    /// state and keeps buffer capacity and the contract table, which is reset
+    /// only if `metadata_to_codehash` is a different map.
+    pub fn begin_tx(
+        &mut self,
+        metadata_to_codehash: &std::sync::Arc<parking_lot::RwLock<MetadataToCodehash>>,
+        mode: CoverageMode,
+    ) {
+        self.reset_for_new_tx();
+        self.cheatcode = CheatcodeInspector::new();
+        self.coverage_mode = mode;
+        if !std::sync::Arc::ptr_eq(&self.metadata_to_codehash, metadata_to_codehash) {
+            self.metadata_to_codehash = metadata_to_codehash.clone();
+            self.contracts = ContractTable::default();
+            self.local = LocalCoverage::default();
         }
     }
 
@@ -694,7 +821,14 @@ impl CombinedInspector {
     #[inline]
     pub fn reset_for_new_tx(&mut self) {
         self.touched.clear();
-        self.bytecode_ptr_cache.clear();
+        // Keep the bitsets' allocations for the next transaction.
+        for bits in &mut self.seen[..self.seen_used] {
+            bits.fill(0);
+        }
+        self.seen_used = 0;
+        self.seen_ids.clear();
+        self.edge_frames.clear();
+        self.last_touch = None;
         self.created_addresses.clear();
         self.call_depth = 0;
         self.create_codehash_stack.clear();
@@ -703,392 +837,195 @@ impl CombinedInspector {
     }
 }
 
-impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedInspector {
-    fn step(&mut self, interp: &mut Interpreter<INTR>, context: &mut CTX) {
-        // Delegate to cheatcode inspector for opcode tracking (warp/roll)
-        if self.cheatcode.state.has_opcode_cheatcodes {
-            self.cheatcode.step(interp, context);
+impl CombinedInspector {
+    /// The contract id of the running frame's code. `None` for a frame with
+    /// no address, which records nothing.
+    fn frame_code(&mut self, interp: &Interpreter<'_, '_, BaseEvmTypes>) -> Option<u32> {
+        // Inside a CREATE, every frame is credited to the init code.
+        if let Some(&create_code) = self.create_codehash_stack.last() {
+            return Some(create_code);
+        }
+        if interp.message().destination.is_zero() {
+            return None;
+        }
+        // evm2 seeds the code's hash from the account it was loaded from.
+        let code_hash = interp.original_bytecode_hash();
+        Some(self.contracts.id(code_hash, interp.original_bytecode_slice(), &self.metadata_to_codehash))
+    }
+
+    /// The running frame's code id, as resolved in `initialize_interp`.
+    #[inline]
+    fn current_code(&self) -> Option<u32> {
+        self.frame_codes.get(self.call_depth as usize).copied().flatten()
+    }
+
+    /// Records an edge marker for the running frame. Edge mode records the
+    /// MARKER in the slot that holds a pc in Full mode. Depth is not part of
+    /// medusa's model — an edge already encodes where control came from — so
+    /// it is pinned to 0.
+    fn push_edge(&mut self, marker: u64) {
+        if let Some(code) = self.current_code() {
+            self.edge_frames[self.call_depth as usize].code = Some(code);
+            self.touched.push(Touch { code, key: marker, depth: 0 });
+        }
+    }
+
+    fn edge_frame(&mut self) -> &mut EdgeFrame {
+        let depth = self.call_depth as usize;
+        if self.edge_frames.len() <= depth {
+            self.edge_frames.resize(depth + 1, EdgeFrame::default());
+        }
+        &mut self.edge_frames[depth]
+    }
+}
+
+/// The opcodes Edge mode steps: the jumps, whose landing is the edge, and the
+/// opcodes that end a frame, whose pc goes into the exit marker.
+fn edge_opcodes() -> OpcodeSet {
+    let mut set = OpcodeSet::EMPTY;
+    for op in [OP_JUMP, OP_JUMPI, OP_STOP, OP_RETURN, OP_REVERT, OP_INVALID, OP_SELFDESTRUCT] {
+        set.insert(op);
+    }
+    set
+}
+
+impl Inspector<BaseEvmTypes> for CombinedInspector {
+    fn inspector_config(&self) -> InspectorConfig {
+        match self.coverage_mode {
+            CoverageMode::Full => InspectorConfig::new(),
+            CoverageMode::Edge => {
+                let mut steps = edge_opcodes();
+                if self.cheatcode.state.has_opcode_cheatcodes {
+                    steps = steps.union(env_opcodes());
+                }
+                InspectorConfig::new().with_steps(steps)
+            }
+        }
+    }
+
+    fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+        let depth = self.call_depth as usize;
+        if self.frame_codes.len() <= depth {
+            self.frame_codes.resize(depth + 1, None);
+        }
+        let code = self.frame_code(interp);
+        self.frame_codes[depth] = code;
+
+        // FULL MODE: pick this frame's pc bitset, sized to cover its code.
+        if let (CoverageMode::Full, Some(code)) = (self.coverage_mode, code) {
+            let next = self.seen_used as u32;
+            let set = *self.seen_ids.entry((code, depth as u32)).or_insert(next);
+            if set == next {
+                if self.seen.len() == self.seen_used {
+                    self.seen.push(Vec::new());
+                }
+                self.seen_used += 1;
+            }
+            // An executed pc is at most the code length (the implicit STOP).
+            let words = (interp.original_bytecode_slice().len() >> 6) + 1;
+            let bits = &mut self.seen[set as usize];
+            if bits.len() < words {
+                bits.resize(words, 0);
+            }
+            if self.frame_seen.len() <= depth {
+                self.frame_seen.resize(depth + 1, 0);
+            }
+            self.frame_seen[depth] = set;
         }
 
-        // Get the opcode being executed FIRST for early exit in branch mode
-        let pc = interp.bytecode.pc();
-        let bytecode = interp.bytecode.bytecode_slice();
-        let opcode = if pc < bytecode.len() { bytecode[pc] } else { 0 };
-
-        // EDGE MODE: medusa's `OnOpcode`, byte for byte.
-        //
-        //   initialized := frame.initialized;  justJumped := frame.justJumped
-        //   lastPC := frame.lastPC
+        // EDGE MODE: medusa's `OnOpcode` for a frame's first opcode:
         //   frame.lastPC = pc;  frame.justJumped = op == JUMP || op == JUMPI
-        //   if !initialized      -> marker = ENTER_MARKER_XOR -> pc ; frame.initialized = true
-        //   else if justJumped   -> marker = lastPC -> pc
-        //   else                 -> return
-        //
-        // The `else -> return` is the whole speedup: almost every opcode leaves
-        // after two field writes, with no codehash lookup and no `touched` push.
-        let mut edge_marker = 0u64;
+        //   marker = ENTER_MARKER_XOR -> pc ; frame.initialized = true
+        // Edge mode doesn't step every opcode, so the entry is recorded here.
+        // A frame without code runs no opcode and records nothing.
+        if self.coverage_mode != CoverageMode::Edge || interp.original_bytecode_slice().is_empty() {
+            return;
+        }
+        let pc = interp.pc();
+        let opcode = interp.opcode();
+        let frame = self.edge_frame();
+        frame.initialized = true;
+        frame.last_pc = pc as u64;
+        frame.just_jumped = opcode == OP_JUMP || opcode == OP_JUMPI;
+        self.push_edge(edge::marker(edge::ENTER_MARKER_XOR, pc as u64));
+    }
+
+    fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+        // Delegate to cheatcode inspector for opcode tracking (warp/roll)
+        if self.cheatcode.state.has_opcode_cheatcodes {
+            self.cheatcode.step(interp);
+        }
+
+        let pc = interp.pc();
+
+        // EDGE MODE: medusa's `OnOpcode`. Only the stepped opcodes reach here;
+        // the edge out of a jump is recorded in `step_end`, where the landing
+        // pc is known, so a step only moves the frame's last pc.
         if self.coverage_mode == CoverageMode::Edge {
-            let depth = self.call_depth as usize;
-            if self.edge_frames.len() <= depth {
-                self.edge_frames.resize(depth + 1, EdgeFrame::default());
-            }
-            let frame = &mut self.edge_frames[depth];
-
-            let was_initialized = frame.initialized;
-            let just_jumped = frame.just_jumped;
-            let last_pc = frame.last_pc;
-
+            let opcode = interp.opcode();
+            let frame = self.edge_frame();
             frame.last_pc = pc as u64;
             frame.just_jumped = opcode == OP_JUMP || opcode == OP_JUMPI;
-
-            if !was_initialized {
-                frame.initialized = true;
-                edge_marker = edge::marker(edge::ENTER_MARKER_XOR, pc as u64);
-            } else if just_jumped {
-                edge_marker = edge::marker(last_pc, pc as u64);
-            } else {
-                return;
-            }
+            return;
         }
 
         // NOT stack_len (EVM operand stack 0-1024) which was causing 44% coverage gap
         let depth = self.call_depth;
-
-        // If we're in a CREATE context, use the pre-computed codehash from the stack
-        // CRITICAL: During CREATE, the address and deployed bytecode aren't available yet,
-        // so we use the codehash computed in create() from the init_code
-        let codehash = if let Some(&create_codehash) = self.create_codehash_stack.last() {
-            // We're inside a CREATE - use the codehash computed in create()
-            // Log first step at each depth to verify we're tracking correctly
-            if pc == 0 {
-                tracing::debug!(
-                    "CombinedInspector::step first PC (CREATE context): depth={}, codehash={:?}, bytecode_len={}",
-                    depth, create_codehash, bytecode.len()
-                );
+        if let Some(code) = self.current_code() {
+            // Push each (code, depth, pc) once per transaction.
+            let set = self.frame_seen[depth as usize] as usize;
+            let word = &mut self.seen[set][pc >> 6];
+            let bit = 1u64 << (pc & 63);
+            if *word & bit == 0 {
+                *word |= bit;
+                self.touched.push(Touch { code, key: pc as u64, depth: depth as u32 });
             }
-            create_codehash
-        } else {
-            // Not in a CREATE context - compute codehash from interpreter's bytecode
-            let contract_addr = interp.input.target_address();
-
-            if contract_addr.is_zero() {
-                return; // Skip if no valid address
-            }
-
-            // FAST PATH: Use bytecode pointer + length as cache key
-            // This avoids expensive metadata hash computation on every step
-            // The bytecode slice pointer is stable within a single interpreter context
-            let bytecode_ptr = bytecode.as_ptr() as usize;
-            let bytecode_len = bytecode.len();
-            let ptr_key = (bytecode_ptr, bytecode_len);
-
-            if let Some(&cached) = self.bytecode_ptr_cache.get(&ptr_key) {
-                // Fast path: bytecode pointer already seen in this tx
-                cached
-            } else {
-                // Slow path: resolve codehash from bytecode
-                // Use unified resolve_codehash which handles EIP-1167 proxies and standard contracts
-                let codehash = {
-                    let map = self.metadata_to_codehash.read();
-                    resolve_codehash(&map, bytecode)
-                }
-                .unwrap_or_else(|| {
-                    // Final fallback: use bytecode length as pseudo-codehash
-                    // This groups contracts by size, preventing explosion from proxies
-                    tracing::trace!(
-                        "Unknown contract (final fallback): bytecode_len={}, addr={:?}",
-                        bytecode_len, contract_addr
-                    );
-                    // Use bytecode length as the hash - contracts of same size are grouped
-                    let mut len_bytes = [0u8; 32];
-                    len_bytes[24..32].copy_from_slice(&(bytecode.len() as u64).to_be_bytes());
-                    B256::from(len_bytes)
-                });
-
-                // Cache by bytecode metadata hash for reuse
-                let metadata_hash = compute_metadata_hash(bytecode);
-                self.codehash_cache.insert(metadata_hash, codehash);
-
-                // Cache by pointer for fast lookup on subsequent steps
-                self.bytecode_ptr_cache.insert(ptr_key, codehash);
-                codehash
-            }
-        };
-
-        // PERF: Use push instead of insert - deduplication happens at end of tx
-        if self.coverage_mode == CoverageMode::Edge {
-            // Edge mode records the MARKER in the slot that holds a pc in Full
-            // mode. Depth is not part of medusa's model — an edge already encodes
-            // where control came from — so it is pinned to 0.
-            self.edge_frames[self.call_depth as usize].codehash = codehash;
-            self.touched.push((codehash, edge_marker as usize, 0));
-        } else {
-            self.touched.push((codehash, pc, depth));
+            self.last_touch = Some((code, pc as u64));
         }
     }
 
-    fn step_end(&mut self, interp: &mut Interpreter<INTR>, context: &mut CTX) {
+    fn step_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
         // Delegate to cheatcode inspector for warp/roll handling
         if self.cheatcode.state.has_opcode_cheatcodes {
-            self.cheatcode.step_end(interp, context);
+            self.cheatcode.step_end(interp);
+        }
+
+        // EDGE MODE: a jump that ran moved the pc to where it landed (taken or
+        // fall-through): record `lastPC -> pc`, which medusa records when the
+        // landing opcode steps. A jump that failed left the pc on itself and
+        // ends the frame, keeping it as the frame's last pc.
+        if self.coverage_mode == CoverageMode::Edge {
+            let pc = interp.pc() as u64;
+            let frame = self.edge_frame();
+            if frame.just_jumped && pc != frame.last_pc {
+                let marker = edge::marker(frame.last_pc, pc);
+                frame.last_pc = pc;
+                frame.just_jumped = false;
+                self.push_edge(marker);
+            }
         }
     }
 
-    fn call(&mut self, context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
+    fn call(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>, message: &mut Message) -> Option<MessageResult> {
         // Increment call depth for coverage tracking (length vm.frames)
         self.call_depth += 1;
 
-        let target = inputs.target_address;
-
         tracing::debug!(
             "Inspector call() to {:?}, caller: {:?}, depth: {}",
-            target,
-            inputs.caller,
+            message.destination,
+            message.caller,
             self.call_depth
         );
 
-        // Check if this is a call to the cheatcode address
-        if target == HEVM_ADDRESS {
-            // Extract bytes from CallInput using the context (handles SharedBuffer properly)
-            let input_data: Bytes = inputs.input.bytes(context);
-
-            tracing::debug!(
-                "HEVM call detected, input len: {}, selector: 0x{}",
-                input_data.len(),
-                if input_data.len() >= 4 {
-                    hex::encode(&input_data[..4])
-                } else {
-                    "short".to_string()
-                }
-            );
-
-            // Handle startPrank/stopPrank directly here since they need caller context
-            if input_data.len() >= 4 {
-                use crate::cheatcodes::{startPrankCall, stopPrankCall};
-                use alloy_sol_types::SolCall;
-
-                let selector = &input_data[..4];
-
-                // Handle startPrank(address)
-                if selector == startPrankCall::SELECTOR {
-                    if let Ok(decoded) = startPrankCall::abi_decode(&input_data) {
-                        // Check if already pranking - Foundry reverts in this case
-                        if self.cheatcode.state.start_prank_caller.is_some() {
-                            // Decrement call_depth since we incremented it at the start
-                            if self.call_depth > 0 {
-                                self.call_depth -= 1;
-                            }
-                            return Some(CallOutcome {
-                                result: InterpreterResult {
-                                    result: InstructionResult::Revert,
-                                    output: Bytes::from_static(b"already pranking"),
-                                    gas: Gas::new(inputs.gas_limit),
-                                },
-                                memory_offset: inputs.return_memory_offset.clone(),
-                                precompile_call_logs: vec![],
-                                was_precompile_called: false,
-                                charged_new_account_state_gas: false,
-                            });
-                        }
-
-                        self.cheatcode.state.start_prank_caller = Some(decoded.msgSender);
-                        self.cheatcode.state.prank_origin = Some(inputs.caller);
-
-                        // Decrement call_depth since we're returning early
-                        if self.call_depth > 0 {
-                            self.call_depth -= 1;
-                        }
-                        return Some(CallOutcome {
-                            result: InterpreterResult {
-                                result: InstructionResult::Return,
-                                output: Bytes::new(),
-                                gas: Gas::new(inputs.gas_limit),
-                            },
-                            memory_offset: inputs.return_memory_offset.clone(),
-                            precompile_call_logs: vec![],
-                            was_precompile_called: false,
-                            charged_new_account_state_gas: false,
-                        });
-                    }
-                }
-
-                // Handle stopPrank()
-                if selector == stopPrankCall::SELECTOR {
-                    self.cheatcode.state.start_prank_caller = None;
-                    self.cheatcode.state.prank_origin = None;
-
-                    // Decrement call_depth since we're returning early
-                    if self.call_depth > 0 {
-                        self.call_depth -= 1;
-                    }
-                    return Some(CallOutcome {
-                        result: InterpreterResult {
-                            result: InstructionResult::Return,
-                            output: Bytes::new(),
-                            gas: Gas::new(inputs.gas_limit),
-                        },
-                        memory_offset: inputs.return_memory_offset.clone(),
-                        precompile_call_logs: vec![],
-                        was_precompile_called: false,
-                        charged_new_account_state_gas: false,
-                    });
-                }
-
-                // Handle deal(address, uint256) - requires DB access
-                use crate::cheatcodes::dealCall;
-                use revm::context_interface::JournalTr;
-                if selector == dealCall::SELECTOR {
-                    if let Ok(decoded) = dealCall::abi_decode(&input_data) {
-                        // Load account mutably from the journal
-                        if let Ok(mut account_load) = context.journal_mut().load_account_mut(decoded.who) {
-                            account_load.data.set_balance(decoded.newBalance);
-                        }
-
-                        // Decrement call_depth since we're returning early
-                        if self.call_depth > 0 {
-                            self.call_depth -= 1;
-                        }
-                        return Some(CallOutcome {
-                            result: InterpreterResult {
-                                result: InstructionResult::Return,
-                                output: Bytes::new(),
-                                gas: Gas::new(inputs.gas_limit),
-                            },
-                            memory_offset: inputs.return_memory_offset.clone(),
-                            precompile_call_logs: vec![],
-                            was_precompile_called: false,
-                            charged_new_account_state_gas: false,
-                        });
-                    }
-                }
-
-                // Handle etch(address, bytes) - requires DB access to set bytecode
-                use crate::cheatcodes::etchCall;
-                use revm::bytecode::Bytecode;
-                if selector == etchCall::SELECTOR {
-                    if let Ok(decoded) = etchCall::abi_decode(&input_data) {
-                        // First, ensure the account exists in the journal by loading it
-                        // This creates the account if it doesn't exist
-                        let _ = context.journal_mut().load_account_mut(decoded.target);
-
-                        // Now use journal's set_code_with_hash to properly set bytecode
-                        let bytecode = Bytecode::new_raw(decoded.code.clone());
-                        let code_hash = bytecode.hash_slow();
-                        context.journal_mut().set_code_with_hash(decoded.target, bytecode, code_hash);
-                        tracing::debug!("vm.etch: set code at {:?}, len={}, hash={:?}", decoded.target, decoded.code.len(), code_hash);
-
-                        // Decrement call_depth since we're returning early
-                        if self.call_depth > 0 {
-                            self.call_depth -= 1;
-                        }
-                        return Some(CallOutcome {
-                            result: InterpreterResult {
-                                result: InstructionResult::Return,
-                                output: Bytes::new(),
-                                gas: Gas::new(inputs.gas_limit),
-                            },
-                            memory_offset: inputs.return_memory_offset.clone(),
-                            precompile_call_logs: vec![],
-                            was_precompile_called: false,
-                            charged_new_account_state_gas: false,
-                        });
-                    }
-                }
-            }
-
-            // Handle generateCalls(uint256 count) - return pre-generated calldatas
-            if input_data.len() >= 4 {
-                use crate::cheatcodes::generateCallsCall;
-                use alloy_sol_types::SolCall;
-                if &input_data[..4] == generateCallsCall::SELECTOR {
-                    if let Ok(decoded) = generateCallsCall::abi_decode(&input_data) {
-                        let count = decoded.count.try_into().unwrap_or(0usize);
-                        let output = self.cheatcode.generate_calls(count);
-
-                        // Decrement call_depth since we're returning early
-                        if self.call_depth > 0 {
-                            self.call_depth -= 1;
-                        }
-                        return Some(CallOutcome {
-                            result: InterpreterResult {
-                                result: InstructionResult::Return,
-                                output,
-                                gas: Gas::new(inputs.gas_limit),
-                            },
-                            memory_offset: inputs.return_memory_offset.clone(),
-                            precompile_call_logs: vec![],
-                            was_precompile_called: false,
-                            charged_new_account_state_gas: false,
-                        });
-                    }
-                }
-            }
-
-            // Delegate to CheatcodeInspector::call() for cheatcodes that need
-            // DB/context access (vm.load, vm.loadVar, etc.).
-            // It returns Some(CallOutcome) if it handled the call.
-            if let Some(outcome) = Inspector::<CTX, INTR>::call(&mut self.cheatcode, context, inputs) {
-                if self.call_depth > 0 {
-                    self.call_depth -= 1;
-                }
-                return Some(outcome);
-            }
-
-            // Handle remaining cheatcodes that don't need DB access
-            let result = self
-                .cheatcode
-                .handle_cheatcode(&input_data)
-                .unwrap_or_else(|| {
-                    if input_data.len() >= 4 {
-                        tracing::debug!(
-                            "Unknown cheatcode selector: 0x{}",
-                            hex::encode(&input_data[..4])
-                        );
-                    }
-                    Bytes::new()
-                });
-
-            tracing::debug!(
-                "After HEVM call, prank_caller: {:?}",
-                self.cheatcode.state.prank_caller
-            );
-
-            // Decrement call_depth since we're returning early for cheatcodes
-            if self.call_depth > 0 {
-                self.call_depth -= 1;
-            }
-
-            // Return success with the result - NEVER revert on HEVM calls
-            return Some(CallOutcome {
-                result: InterpreterResult {
-                    result: InstructionResult::Return,
-                    output: result,
-                    gas: Gas::new(inputs.gas_limit),
-                },
-                memory_offset: inputs.return_memory_offset.clone(),
-                precompile_call_logs: vec![],
-                was_precompile_called: false,
-                charged_new_account_state_gas: false,
-            });
-        }
-
-        // Unified prank application (now correct on value-bearing calls too),
-        // shared with the standalone cheatcode inspector. If it short-circuits the
-        // call (failed value transfer), no call_end fires for this frame — so
-        // balance the call_depth incremented at the top of this hook.
-        if let Some(outcome) = self.cheatcode.apply_prank_to_call(context, inputs) {
-            if self.call_depth > 0 {
-                self.call_depth -= 1;
-            }
-            return Some(outcome);
-        }
-
-        None
+        // CheatcodeInspector answers HEVM calls (it never lets one through) and
+        // applies pranks to the rest. `call_end` runs for a call answered here
+        // too, and decrements the depth then.
+        self.cheatcode.call(interp, message)
     }
 
-    fn call_end(&mut self, context: &mut CTX, inputs: &CallInputs, outcome: &mut CallOutcome) {
+    fn call_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>, message: &Message, result: &mut MessageResult) {
         // Resolve a pending pranked value transfer (no-op unless one is pending).
-        self.cheatcode.finish_prank_value_transfer(context, inputs, outcome);
+        self.cheatcode.finish_prank_value_transfer(interp, message, result);
 
         // Edge mode: medusa's `OnExit` records how the frame left —
         // `lastPC -> REVERT_MARKER_XOR` or `lastPC -> RETURN_MARKER_XOR`. Skipped
@@ -1102,21 +1039,25 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedIn
                 // that has never been seen — an unbounded novelty source, the same
                 // one already excluded from the result dimension.
                 let out_of_gas = matches!(
-                    outcome.result.result,
-                    InstructionResult::OutOfGas
-                        | InstructionResult::MemoryOOG
-                        | InstructionResult::MemoryLimitOOG
-                        | InstructionResult::PrecompileOOG
-                        | InstructionResult::InvalidOperandOOG
+                    result.stop,
+                    InstrStop::OutOfGas
+                        | InstrStop::MemoryOOG
+                        | InstrStop::MemoryLimitOOG
+                        | InstrStop::PrecompileOOG
+                        | InstrStop::InvalidOperandOOG
                 );
                 if frame.initialized && !out_of_gas {
-                    let xor = if outcome.result.result.is_revert() {
+                    let xor = if result.stop.is_revert() {
                         edge::REVERT_MARKER_XOR
                     } else {
                         edge::RETURN_MARKER_XOR
                     };
                     let marker = edge::marker(frame.last_pc, xor);
-                    self.touched.push((frame.codehash, marker as usize, 0));
+                    let code = match frame.code {
+                        Some(code) => code,
+                        None => self.contracts.zero_id(),
+                    };
+                    self.touched.push(Touch { code, key: marker, depth: 0 });
                 }
                 // The slot is reused by the next frame at this depth.
                 self.edge_frames[depth] = EdgeFrame::default();
@@ -1126,11 +1067,10 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedIn
         // Cheap any-depth assertion-failure detection. Both flags are sticky
         // for the tx — once set they stay set. Cost: at most a 4-byte selector
         // + 1-byte panic-code compare per CALL frame.
-        use revm::interpreter::InstructionResult;
-        match outcome.result.result {
+        match result.stop {
             // assert(false) on solc 0.8+ → Revert with Panic(uint256) selector + code 1.
-            InstructionResult::Revert if !self.nested_panic_1 => {
-                let out = &outcome.result.output;
+            InstrStop::Revert if !self.nested_panic_1 => {
+                let out = &result.output;
                 if out.len() >= 4 + 32
                     && out[..4] == PANIC_SELECTOR
                     && out[4 + 31] == 1
@@ -1139,7 +1079,7 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedIn
                 }
             }
             // Pre-0.8 `assert(false)` compiles to INVALID (0xFE).
-            InstructionResult::InvalidFEOpcode | InstructionResult::OpcodeNotFound => {
+            InstrStop::InvalidFEOpcode | InstrStop::OpcodeNotFound => {
                 self.nested_invalid_fe = true;
             }
             _ => {}
@@ -1151,61 +1091,29 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedIn
         }
     }
 
-    fn create(
-        &mut self,
-        context: &mut CTX,
-        inputs: &mut revm::interpreter::CreateInputs,
-    ) -> Option<revm::interpreter::CreateOutcome> {
+    fn create(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>, message: &mut Message) -> Option<MessageResult> {
         // Increment depth for consistency, though CREATE implies a new context
         self.call_depth += 1;
 
-        // Compute the codehash for this CREATE's init code
-        // This is pushed onto a stack so we know which codehash to use during constructor execution
-        // CRITICAL: During CREATE, the address and deployed bytecode aren't known yet,
-        // so we must pre-compute the codehash from the init_code passed to CREATE
-        let init_code = &inputs.init_code();
-        let init_code_len = init_code.len();
-        let codehash = {
-            let map = self.metadata_to_codehash.read();
-            // Use unified resolve_codehash which handles EIP-1167 proxies and standard contracts
-            resolve_codehash(&map, init_code)
-        }
-        .unwrap_or_else(|| {
-            // Final fallback: use init code LENGTH as pseudo-codehash
-            // This groups contracts by size, preventing explosion from different constructor args
-            tracing::debug!(
-                "CombinedInspector::create fallback: init_code_len={}",
-                init_code_len
-            );
-            let mut len_bytes = [0u8; 32];
-            len_bytes[24..32].copy_from_slice(&(init_code_len as u64).to_be_bytes());
-            B256::from(len_bytes)
-        });
-
-        tracing::debug!(
-            "CombinedInspector::create: depth={}, init_code_len={}, codehash={:?}",
-            self.call_depth,
-            init_code_len,
-            codehash
+        // Frames inside this CREATE are credited to its init code.
+        let init_code = &message.code;
+        let code = self.contracts.id(
+            init_code.hash_slow(),
+            init_code.original_byte_slice(),
+            &self.metadata_to_codehash,
         );
-
-        self.create_codehash_stack.push(codehash);
+        self.create_codehash_stack.push(code);
 
         // Delegate to cheatcode inspector for prank handling on CREATE
-        <CheatcodeInspector as Inspector<CTX, INTR>>::create(&mut self.cheatcode, context, inputs)
+        self.cheatcode.create(interp, message)
     }
 
-    fn create_end(
-        &mut self,
-        _context: &mut CTX,
-        _inputs: &revm::interpreter::CreateInputs,
-        outcome: &mut revm::interpreter::CreateOutcome,
-    ) {
+    fn create_end(&mut self, _interp: &mut Interpreter<'_, '_, BaseEvmTypes>, _message: &Message, result: &mut MessageResult) {
         tracing::debug!(
             "CombinedInspector::create_end: depth={}, result={:?}, address={:?}",
             self.call_depth,
-            outcome.result.result,
-            outcome.address
+            result.stop,
+            result.created_address
         );
 
         // Pop the codehash for this CREATE context
@@ -1216,8 +1124,8 @@ impl<CTX: ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for CombinedIn
         }
 
         // Capture successfully created addresses
-        if let InstructionResult::Return = outcome.result.result {
-            if let Some(addr) = outcome.address {
+        if let InstrStop::Return = result.stop {
+            if let Some(addr) = result.created_address {
                 tracing::debug!("CombinedInspector captured created address: {:?}", addr);
                 self.created_addresses.push(addr);
             }
@@ -1263,7 +1171,7 @@ pub fn num_codehashes(coverage: &CoverageMap) -> usize {
 /// Unlike the tuple impl which uses or_else for call(), this ALWAYS calls both inspectors.
 pub struct TracingWithCheatcodes {
     pub cheatcode: CheatcodeInspector,
-    pub tracing: revm_inspectors::tracing::TracingInspector,
+    pub tracing: evm2_inspectors::tracing::TracingInspector,
     /// Storage reads captured during execution: (address, slot) -> value
     pub storage_reads: FxHashMap<(Address, U256), U256>,
     /// Pending SLOAD: slot being loaded (set in step, value captured in step_end)
@@ -1275,10 +1183,10 @@ pub struct TracingWithCheatcodes {
 }
 
 impl TracingWithCheatcodes {
-    pub fn new(config: revm_inspectors::tracing::TracingInspectorConfig) -> Self {
+    pub fn new(config: evm2_inspectors::tracing::TracingInspectorConfig) -> Self {
         Self {
             cheatcode: CheatcodeInspector::new(),
-            tracing: revm_inspectors::tracing::TracingInspector::new(config),
+            tracing: evm2_inspectors::tracing::TracingInspector::new(config),
             storage_reads: FxHashMap::default(),
             pending_sload: None,
             pcs_hit: Vec::new(),
@@ -1286,7 +1194,7 @@ impl TracingWithCheatcodes {
         }
     }
 
-    pub fn into_traces(self) -> revm_inspectors::tracing::CallTraceArena {
+    pub fn into_traces(self) -> evm2_inspectors::tracing::CallTraceArena {
         self.tracing.into_traces()
     }
 
@@ -1311,37 +1219,27 @@ impl TracingWithCheatcodes {
     }
 }
 
-// Implement Inspector for TracingWithCheatcodes with concrete bounds that match mainnet context
-use revm_inspector::JournalExt;
-use revm::interpreter::interpreter::EthInterpreter;
-
-impl<CTX> revm::Inspector<CTX, EthInterpreter> for TracingWithCheatcodes
-where
-    CTX: ContextTr<Journal: JournalExt>,
-{
-    fn initialize_interp(
-        &mut self,
-        interp: &mut Interpreter<EthInterpreter>,
-        context: &mut CTX,
-    ) {
-        self.cheatcode.initialize_interp(interp, context);
-        self.tracing.initialize_interp(interp, context);
+impl Inspector<BaseEvmTypes> for TracingWithCheatcodes {
+    fn inspector_config(&self) -> InspectorConfig {
+        // Every step: PCs and SLOADs are recorded here, whatever the tracer records.
+        InspectorConfig::new()
     }
 
-    fn step(&mut self, interp: &mut Interpreter<EthInterpreter>, context: &mut CTX) {
-        self.cheatcode.step(interp, context);
-        self.tracing.step(interp, context);
+    fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+        self.cheatcode.initialize_interp(interp);
+        self.tracing.initialize_interp(interp);
+    }
+
+    fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+        self.cheatcode.step(interp);
+        self.tracing.step(interp);
 
         // PC tracking: capture current PC for solver closest approach analysis
-        let pc = interp.bytecode.pc();
+        let pc = interp.pc();
 
         // Compute codehash from bytecode if we haven't already
-        // This is more reliable than trying to get it from call() context
-        if self.current_codehash.is_none() {
-            let bytecode = interp.bytecode.bytecode_slice();
-            if !bytecode.is_empty() {
-                self.current_codehash = Some(keccak256(bytecode));
-            }
+        if self.current_codehash.is_none() && !interp.original_bytecode_slice().is_empty() {
+            self.current_codehash = Some(interp.original_bytecode_hash());
         }
 
         // Track PC with current codehash (if we know it)
@@ -1350,16 +1248,10 @@ where
         }
 
         // SLOAD tracking: capture storage slot being loaded for solver state resolution
-        let bytecode = interp.bytecode.bytecode_slice();
-        let opcode = if pc < bytecode.len() { bytecode[pc] } else { 0 };
-
         const OP_SLOAD: u8 = 0x54;
-        if opcode == OP_SLOAD {
-            let stack_len = interp.stack.len();
-            if stack_len >= 1 {
-                let stack_data = interp.stack.data();
-                let slot = stack_data[stack_data.len() - 1]; // Top of stack is the slot
-                let contract_addr = interp.input.target_address();
+        if interp.opcode() == OP_SLOAD {
+            if let Some(&slot) = interp.stack().as_slice().last() {
+                let contract_addr = interp.message().destination;
                 // Record pending SLOAD - we'll capture the value in step_end
                 self.pending_sload = Some((contract_addr, slot));
                 tracing::trace!(
@@ -1370,16 +1262,13 @@ where
         }
     }
 
-    fn step_end(&mut self, interp: &mut Interpreter<EthInterpreter>, context: &mut CTX) {
-        self.cheatcode.step_end(interp, context);
-        self.tracing.step_end(interp, context);
+    fn step_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+        self.cheatcode.step_end(interp);
+        self.tracing.step_end(interp);
 
         // Capture SLOAD result: after SLOAD executes, the value is on top of stack
         if let Some((addr, slot)) = self.pending_sload.take() {
-            let stack_len = interp.stack.len();
-            if stack_len >= 1 {
-                let stack_data = interp.stack.data();
-                let value = stack_data[stack_data.len() - 1]; // Top of stack is the loaded value
+            if let Some(&value) = interp.stack().as_slice().last() {
                 self.storage_reads.insert((addr, slot), value);
                 tracing::trace!(
                     "TracingWithCheatcodes SLOAD result: addr={:?}, slot={:?}, value={:?}",
@@ -1389,72 +1278,46 @@ where
         }
     }
 
-    fn log(&mut self, context: &mut CTX, log: revm::primitives::Log) {
-        <CheatcodeInspector as revm::Inspector<CTX, EthInterpreter>>::log(&mut self.cheatcode, context, log.clone());
-        self.tracing.log(context, log);
+    fn log(&mut self, log: &alloy_primitives::Log, host: &mut evm2::Evm<'_, BaseEvmTypes>) {
+        self.cheatcode.log(log, host);
+        Inspector::<BaseEvmTypes>::log(&mut self.tracing, log, host);
     }
 
-    fn call(&mut self, context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
-        // ALWAYS call tracing first to start the trace
-        // This prevents "can't start step without starting a trace first" panic
-        let _tracing_result = self.tracing.call(context, inputs);
-
-        // Track codehash for PC recording
-        // We'll capture it in step() when we first execute bytecode since we have access to interp there
-        // For now, just mark that we're in a call
-        let target = inputs.target_address;
-        if !target.is_zero() {
-            // Compute codehash from the input bytecode if available
-            let input_bytes = inputs.input.bytes(context);
-            if !input_bytes.is_empty() {
-                // This isn't the bytecode we want - it's the calldata
-                // We need to get the codehash from the target contract
-                // Set a flag to capture in step()
-            }
-        }
-
-        // Then let cheatcode handle its logic (modifies inputs.caller for pranks, intercepts HEVM)
-        let cheatcode_result = <CheatcodeInspector as revm::Inspector<CTX, EthInterpreter>>::call(&mut self.cheatcode, context, inputs);
-
-        // If cheatcode intercepted (returned Some), use that result
-        // Otherwise, tracing's result (which is always None) is used
-        cheatcode_result
+    fn call(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>, message: &mut Message) -> Option<MessageResult> {
+        // ALWAYS call tracing first to start the trace, before the cheatcode
+        // inspector rewrites the caller for pranks or answers HEVM calls.
+        let _ = self.tracing.call(interp, message);
+        self.cheatcode.call(interp, message)
     }
 
-    fn call_end(&mut self, context: &mut CTX, inputs: &CallInputs, outcome: &mut CallOutcome) {
-        <CheatcodeInspector as revm::Inspector<CTX, EthInterpreter>>::call_end(&mut self.cheatcode, context, inputs, outcome);
-        self.tracing.call_end(context, inputs, outcome);
+    fn call_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>, message: &Message, result: &mut MessageResult) {
+        self.cheatcode.call_end(interp, message, result);
+        self.tracing.call_end(interp, message, result);
 
         // Clear current codehash when exiting a call
         // Note: this is simplified - nested calls would need a stack
         self.current_codehash = None;
     }
 
-    fn create(
-        &mut self,
-        context: &mut CTX,
-        inputs: &mut revm::interpreter::CreateInputs,
-    ) -> Option<revm::interpreter::CreateOutcome> {
+    fn create(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>, message: &mut Message) -> Option<MessageResult> {
         // ALWAYS call tracing first
-        let _tracing_result = self.tracing.create(context, inputs);
-        <CheatcodeInspector as revm::Inspector<CTX, EthInterpreter>>::create(&mut self.cheatcode, context, inputs)
+        let _ = self.tracing.create(interp, message);
+        self.cheatcode.create(interp, message)
     }
 
-    fn create_end(
+    fn create_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>, message: &Message, result: &mut MessageResult) {
+        self.cheatcode.create_end(interp, message, result);
+        self.tracing.create_end(interp, message, result);
+    }
+
+    fn selfdestruct(
         &mut self,
-        context: &mut CTX,
-        inputs: &revm::interpreter::CreateInputs,
-        outcome: &mut revm::interpreter::CreateOutcome,
+        contract: &Address,
+        target: &Address,
+        value: &U256,
+        host: &mut evm2::Evm<'_, BaseEvmTypes>,
     ) {
-        <CheatcodeInspector as revm::Inspector<CTX, EthInterpreter>>::create_end(&mut self.cheatcode, context, inputs, outcome);
-        self.tracing.create_end(context, inputs, outcome);
-    }
-
-    fn selfdestruct(&mut self, contract: Address, target: Address, value: U256) {
-        // Use fully qualified syntax to resolve the context type
-        <revm_inspectors::tracing::TracingInspector as revm::Inspector<CTX, EthInterpreter>>::selfdestruct(
-            &mut self.tracing, contract, target, value
-        );
+        Inspector::<BaseEvmTypes>::selfdestruct(&mut self.tracing, contract, target, value, host);
     }
 }
 
@@ -1590,7 +1453,7 @@ mod tests {
         let mut inspector = CombinedInspector::new();
 
         // Add some data
-        inspector.touched.push((B256::ZERO, 100, 1));
+        inspector.touched.push(Touch { code: 0, key: 100, depth: 1 });
         inspector.call_depth = 5;
         inspector.created_addresses.push(Address::ZERO);
 
@@ -1608,7 +1471,7 @@ mod tests {
 
         // Add data to grow the vec
         for i in 0..1000 {
-            inspector.touched.push((B256::ZERO, i, 1));
+            inspector.touched.push(Touch { code: 0, key: i, depth: 1 });
         }
 
         let capacity_before = inspector.touched.capacity();

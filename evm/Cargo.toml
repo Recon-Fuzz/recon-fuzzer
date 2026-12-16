@@ -9,9 +9,8 @@ primitives.workspace = true
 config.workspace = true
 abi.workspace = true
 
-revm = { workspace = true, features = ["std", "serde"] }
-revm-inspector = "41.0"
-revm-inspectors = { version = "0.41", default-features = false, features = ["std"] }
+evm2.workspace = true
+evm2-inspectors.workspace = true
 alloy.workspace = true
 alloy-primitives.workspace = true
 alloy-sol-types.workspace = true
@@ -51,4 +50,8 @@ harness = false
 
 [[bench]]
 name = "shrink_hotpath"
+harness = false
+
+[[bench]]
+name = "liquity"
 harness = false

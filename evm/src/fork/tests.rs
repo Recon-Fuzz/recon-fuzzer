@@ -229,27 +229,21 @@ fn test_fork_options_with_storage_dump() {
 #[test]
 fn test_forkable_db_empty_basic() {
     use alloy_primitives::Address;
-    use revm::database::DatabaseRef;
 
     let db = ForkableDb::new_empty();
 
     // Empty DB should return None for unknown addresses
-    let result = db.basic_ref(Address::ZERO);
-    assert!(result.is_ok());
-    assert!(result.unwrap().is_none());
+    assert!(db.account(Address::ZERO).is_none());
 }
 
 #[test]
 fn test_forkable_db_empty_storage() {
     use alloy_primitives::{Address, U256};
-    use revm::database::DatabaseRef;
 
     let db = ForkableDb::new_empty();
 
     // Empty DB should return ZERO for unknown storage
-    let result = db.storage_ref(Address::ZERO, U256::ZERO);
-    assert!(result.is_ok());
-    assert_eq!(result.unwrap(), U256::ZERO);
+    assert_eq!(db.get_storage(Address::ZERO, U256::ZERO), Some(U256::ZERO));
 }
 
 /// Integration tests that require network access
@@ -258,7 +252,6 @@ fn test_forkable_db_empty_storage() {
 mod integration_tests {
     use super::*;
     use alloy_primitives::{Address, U256};
-    use revm::database::DatabaseRef;
 
     // Mainnet addresses for testing
     const WETH: &str = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2";
@@ -295,8 +288,8 @@ mod integration_tests {
 
         // Fetch WETH account - this should trigger RPC
         let weth = parse_address(WETH);
-        let account = fork_db.basic_ref(weth).expect("Failed to fetch WETH");
-        assert!(account.is_some(), "WETH should exist");
+        let account = fork_db.fetch_account(weth).expect("Failed to fetch WETH");
+        assert!(!account.is_empty_code_hash(), "WETH should exist");
 
         let after_first_fetch = fork_db.rpc_call_count();
         assert!(
@@ -305,7 +298,7 @@ mod integration_tests {
         );
 
         // Fetch WETH again - should hit cache, no new RPC call
-        let _account2 = fork_db.basic_ref(weth).expect("Failed to fetch WETH again");
+        let _account2 = fork_db.fetch_account(weth).expect("Failed to fetch WETH again");
         let after_cached_fetch = fork_db.rpc_call_count();
         assert_eq!(after_cached_fetch, after_first_fetch, "Should have hit cache");
 
@@ -336,7 +329,7 @@ mod integration_tests {
         // Fetch storage slot 0 (totalSupply for most ERC20s)
         let calls_before = fork_db.rpc_call_count();
         let slot0 = fork_db
-            .storage_ref(usdc, U256::ZERO)
+            .fetch_storage(usdc, U256::ZERO)
             .expect("Failed to fetch slot 0");
         let calls_after_first = fork_db.rpc_call_count();
 
@@ -347,7 +340,7 @@ mod integration_tests {
 
         // Fetch same slot again - should hit cache
         let _slot0_again = fork_db
-            .storage_ref(usdc, U256::ZERO)
+            .fetch_storage(usdc, U256::ZERO)
             .expect("Failed to fetch slot 0 again");
         let calls_after_cached = fork_db.rpc_call_count();
         assert_eq!(
@@ -357,7 +350,7 @@ mod integration_tests {
 
         // Fetch different slot - should trigger new RPC
         let slot1 = fork_db
-            .storage_ref(usdc, U256::from(1))
+            .fetch_storage(usdc, U256::from(1))
             .expect("Failed to fetch slot 1");
         let calls_after_new_slot = fork_db.rpc_call_count();
         assert!(
@@ -389,13 +382,13 @@ mod integration_tests {
 
         // Fetch from first DB
         let _account1 = fork_db1
-            .basic_ref(weth)
+            .fetch_account(weth)
             .expect("Failed to fetch WETH from db1");
         let calls1 = fork_db1.rpc_call_count();
 
         // Fetch from cloned DB - should hit shared cache!
         let _account2 = fork_db2
-            .basic_ref(weth)
+            .fetch_account(weth)
             .expect("Failed to fetch WETH from db2");
         let calls2 = fork_db2.rpc_call_count();
 
@@ -437,8 +430,8 @@ mod integration_tests {
 
         // Fetch all contracts
         for addr in &addresses {
-            let account = fork_db.basic_ref(*addr).expect("Failed to fetch account");
-            assert!(account.is_some(), "Contract should exist");
+            let account = fork_db.fetch_account(*addr).expect("Failed to fetch account");
+            assert!(!account.is_empty_code_hash(), "Contract should exist");
         }
 
         let calls_after_fetch = fork_db.rpc_call_count();
@@ -446,7 +439,7 @@ mod integration_tests {
 
         // Fetch all again - should all hit cache
         for addr in &addresses {
-            let _ = fork_db.basic_ref(*addr).expect("Failed to fetch account");
+            let _ = fork_db.fetch_account(*addr).expect("Failed to fetch account");
         }
 
         let calls_after_cached = fork_db.rpc_call_count();
@@ -493,9 +486,9 @@ mod integration_tests {
                 .expect("Failed to create fork DB");
 
             let weth = parse_address(WETH);
-            let _ = fork_db.basic_ref(weth).expect("Failed to fetch WETH");
+            let _ = fork_db.fetch_account(weth).expect("Failed to fetch WETH");
             let _ = fork_db
-                .storage_ref(weth, U256::ZERO)
+                .fetch_storage(weth, U256::ZERO)
                 .expect("Failed to fetch storage");
 
             fork_db
@@ -525,7 +518,7 @@ mod integration_tests {
             // Fetch WETH - should hit cache (no new RPC calls needed for account)
             let initial_calls = fork_db.rpc_call_count();
             let weth = parse_address(WETH);
-            let _ = fork_db.basic_ref(weth).expect("Failed to fetch WETH");
+            let _ = fork_db.fetch_account(weth).expect("Failed to fetch WETH");
             let after_calls = fork_db.rpc_call_count();
 
             assert_eq!(initial_calls, after_calls, "Should have hit loaded cache");
