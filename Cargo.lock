@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "0.4.18"
+version = "0.4.19"
 dependencies = [
  "alloy-dyn-abi",
  "alloy-json-abi",
@@ -889,7 +889,7 @@ dependencies = [
 
 [[package]]
 name = "analysis"
-version = "0.4.18"
+version = "0.4.19"
 dependencies = [
  "alloy-dyn-abi",
  "alloy-primitives",
@@ -1855,7 +1855,7 @@ dependencies = [
 
 [[package]]
 name = "campaign"
-version = "0.4.18"
+version = "0.4.19"
 dependencies = [
  "abi",
  "alloy-dyn-abi",
@@ -2010,7 +2010,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cli"
-version = "0.4.18"
+version = "0.4.19"
 dependencies = [
  "abi",
  "alloy-dyn-abi",
@@ -2063,7 +2063,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "config"
-version = "0.4.18"
+version = "0.4.19"
 dependencies = [
  "alloy-primitives",
  "hex-literal",
@@ -2778,7 +2778,7 @@ dependencies = [
 
 [[package]]
 name = "evm"
-version = "0.4.18"
+version = "0.4.19"
 dependencies = [
  "abi",
  "alloy",
@@ -4892,7 +4892,7 @@ dependencies = [
 
 [[package]]
 name = "primitives"
-version = "0.4.18"
+version = "0.4.19"
 dependencies = [
  "alloy-primitives",
  "hex",
@@ -5191,7 +5191,7 @@ dependencies = [
 
 [[package]]
 name = "recon-web"
-version = "0.4.18"
+version = "0.4.19"
 dependencies = [
  "alloy-dyn-abi",
  "alloy-json-abi",
