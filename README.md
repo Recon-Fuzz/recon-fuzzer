@@ -450,7 +450,8 @@ Huge thanks to the **[Crytic](https://github.com/crytic)** team for [Echidna](ht
 
 Also built on top of:
 
-- [revm](https://github.com/bluealloy/revm) — EVM execution
+- [evm2](https://github.com/alloy-rs/evm2) — EVM execution
+- [revm](https://github.com/bluealloy/revm) — EVM execution in the browser fuzzer
 - [alloy](https://github.com/alloy-rs/alloy) — Ethereum primitives
 - [Foundry](https://github.com/foundry-rs/foundry) — project compilation
 
